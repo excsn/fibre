@@ -83,6 +83,8 @@ pub struct ClientBuilder {
   roots: Vec<Vec<u8>>,
   identity: Option<(Vec<u8>, Vec<u8>)>,
   bundled_roots: bool,
+  #[cfg(feature = "rustls")]
+  post_quantum: bool,
   #[cfg(feature = "native-tls")]
   native_tls: bool,
 }
@@ -110,6 +112,8 @@ impl Default for ClientBuilder {
       roots: Vec::new(),
       identity: None,
       bundled_roots: true,
+      #[cfg(feature = "rustls")]
+      post_quantum: true,
       #[cfg(feature = "native-tls")]
       native_tls: !cfg!(feature = "rustls"),
     }
@@ -232,6 +236,13 @@ impl ClientBuilder {
     self
   }
 
+  /// Whether rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, on by default. An X25519 share goes beside it, so a server without the hybrid agrees X25519 with no extra round trip. Off, rustls offers X25519 first. HTTP/3 follows the same setting. No effect with `use_native_tls`.
+  #[cfg(feature = "rustls")]
+  pub fn post_quantum(mut self, on: bool) -> Self {
+    self.post_quantum = on;
+    self
+  }
+
   /// HTTPS through the platform's TLS (Security.framework, SChannel or OpenSSL) instead of rustls.
   #[cfg(feature = "native-tls")]
   pub fn use_native_tls(mut self) -> Self {
@@ -286,7 +297,8 @@ impl ClientBuilder {
       for der in &self.roots {
         store.add(rustls::pki_types::CertificateDer::from(der.clone())).map_err(|e| Error::Tls(e.to_string()))?;
       }
-      let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+      let provider = if self.post_quantum { fibre_pq::crypto_provider() } else { fibre_pq::classical_crypto_provider() };
+      let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?
         .with_root_certificates(store);

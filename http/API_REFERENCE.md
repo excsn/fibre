@@ -37,7 +37,7 @@ An HTTP/1.1, HTTP/2 and HTTP/3 client whose blocking and async handles share one
 | `http1` | yes | HTTP/1.1 through `ureq-proto` |
 | `http2` | yes | HTTP/2 through `h2` |
 | `http3` | no | HTTP/3 over QUIC through `quinn-proto`. Turns on `rustls` |
-| `rustls` | yes | TLS through rustls with the ring provider |
+| `rustls` | yes | TLS through rustls with the ring provider, offering X25519MLKEM768 first through `fibre_pq` |
 | `webpki-roots` | yes | The bundled Mozilla root list, for rustls |
 | `native-roots` | no | The OS root store, for rustls |
 | `native-tls` | no | TLS through the platform library. The default TLS when `rustls` is off |
@@ -92,6 +92,7 @@ Configuration for both clients. `Default` is the configuration `new()` uses.
 * `pub fn add_root_certificate(self, der: Vec<u8>) -> Self`: trusts a DER root beside the default roots.
 * `pub fn no_bundled_roots(self) -> Self`: trusts only added roots.
 * `pub fn identity(self, cert_chain_pem: Vec<u8>, key_pem: Vec<u8>) -> Self`: presents a PEM certificate chain and its PEM key when a server asks for a client certificate. With rustls the key may be RSA, ECDSA or Ed25519. With native-tls on macOS it must be RSA in PKCS#8. A chain or key that does not parse fails the build with `Error::Tls`.
+* `pub fn post_quantum(self, on: bool) -> Self`: under `rustls`. Whether rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, with an X25519 share beside it. Default: `true`. Off, X25519 is offered first. Applies to HTTP/3 too. No effect with `use_native_tls`.
 * `pub fn use_native_tls(self) -> Self`: under `native-tls`.
 * `pub fn cookie_store(self, on: bool) -> Self`: under `cookies`. Default: `false`.
 * `pub fn proxy(self, proxy: Proxy) -> Self`: every request through `proxy`, in place of the environment's.

@@ -1118,6 +1118,7 @@ dependencies = [
  "bytes",
  "cookie_store",
  "fibre",
+ "fibre_pq",
  "flate2",
  "futures-core",
  "futures-util",

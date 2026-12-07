@@ -32,9 +32,28 @@ fn server_tls(cert: &Cert, alpn: &[u8]) -> rustls::ServerConfig {
   tls
 }
 
-/// An HTTP/3 server on quinn and h3. `GET /` answers `hello`, `POST /echo` echoes the body and `GET /big` sends `BIG` bytes. `/early` answers 405 without reading the request and keeps the stream open for 30 s.
+/// TLS for an HTTP/3 server on rustls with aws-lc-rs that agrees X25519MLKEM768 and no other group.
+fn hybrid_only_server_tls(cert: &Cert) -> rustls::ServerConfig {
+  let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key.clone()).unwrap();
+  let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+  provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+  let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![rustls::pki_types::CertificateDer::from(cert.der.clone())], key)
+    .unwrap();
+  tls.alpn_protocols = vec![b"h3".to_vec()];
+  tls
+}
+
 fn h3_server(cert: &Cert) -> SocketAddr {
-  let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls(cert, b"h3")).unwrap();
+  h3_server_on(server_tls(cert, b"h3"))
+}
+
+/// An HTTP/3 server on quinn and h3. `GET /` answers `hello`, `POST /echo` echoes the body and `GET /big` sends `BIG` bytes. `/early` answers 405 without reading the request and keeps the stream open for 30 s.
+fn h3_server_on(tls: rustls::ServerConfig) -> SocketAddr {
+  let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
   let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
   let (tx, rx) = std::sync::mpsc::channel();
   std::thread::spawn(move || {
@@ -366,5 +385,23 @@ fn http3_rejects_an_untrusted_certificate() {
   let c = cert();
   let addr = h3_server(&c);
   let client = SyncClient::builder().http3_prior_knowledge().timeout(Duration::from_secs(5)).build_sync().unwrap();
+  assert!(client.get(url(addr, "/")).send().is_err());
+}
+
+#[test]
+fn http3_agrees_x25519mlkem768_with_a_server_that_accepts_only_it() {
+  let c = cert();
+  let addr = h3_server_on(hybrid_only_server_tls(&c));
+  let client = SyncClient::builder().add_root_certificate(c.der.clone()).http3_prior_knowledge().timeout(Duration::from_secs(10)).build_sync().unwrap();
+  let r = client.get(url(addr, "/")).send().unwrap();
+  assert_eq!(r.version(), Version::HTTP_3);
+  assert_eq!(r.text().unwrap(), "hello");
+}
+
+#[test]
+fn http3_with_post_quantum_off_is_refused_by_a_server_that_accepts_only_the_hybrid() {
+  let c = cert();
+  let addr = h3_server_on(hybrid_only_server_tls(&c));
+  let client = SyncClient::builder().add_root_certificate(c.der.clone()).http3_prior_knowledge().post_quantum(false).timeout(Duration::from_secs(5)).build_sync().unwrap();
   assert!(client.get(url(addr, "/")).send().is_err());
 }

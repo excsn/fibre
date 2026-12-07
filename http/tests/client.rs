@@ -426,7 +426,86 @@ mod tls {
     MtlsServer { addr: listen(config), root, client_chain: client_cert.pem().into_bytes(), client_key: client_key.serialize_pem().into_bytes() }
   }
 
+  /// What a server saw of one handshake: the group it agreed and how many ClientHellos arrived. A second ClientHello follows a HelloRetryRequest.
+  pub struct Handshake {
+    pub group: Option<rustls::NamedGroup>,
+    pub client_hellos: usize,
+  }
+
+  pub struct ReportingServer {
+    pub addr: SocketAddr,
+    pub root: Vec<u8>,
+    pub handshakes: std::sync::mpsc::Receiver<Handshake>,
+  }
+
+  /// A server on rustls with aws-lc-rs, an X25519MLKEM768 independent of fibre_pq, preferring `groups` in that order and reporting every handshake.
+  pub fn reporting_server(groups: &[rustls::NamedGroup]) -> ReportingServer {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let root = cert.cert.der().to_vec();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = groups.iter().map(|name| *rustls::crypto::aws_lc_rs::ALL_KX_GROUPS.iter().find(|group| group.name() == *name).unwrap()).collect();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+      .with_protocol_versions(&[&rustls::version::TLS13])
+      .unwrap()
+      .with_no_client_auth()
+      .with_single_cert(vec![cert.cert.der().clone()], key)
+      .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let (report, handshakes) = std::sync::mpsc::channel();
+    ReportingServer { addr: listen_reporting(config, Some(report)), root, handshakes }
+  }
+
+  /// A socket that keeps a copy of every byte read from it.
+  struct Recording {
+    socket: tokio::net::TcpStream,
+    read: Vec<u8>,
+  }
+
+  impl tokio::io::AsyncRead for Recording {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+      let before = buf.filled().len();
+      let this = &mut *self;
+      let poll = std::pin::Pin::new(&mut this.socket).poll_read(cx, buf);
+      this.read.extend_from_slice(&buf.filled()[before..]);
+      poll
+    }
+  }
+
+  impl tokio::io::AsyncWrite for Recording {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+      std::pin::Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+  }
+
+  /// Plaintext handshake records a client sent before its first encrypted record: one per ClientHello.
+  fn client_hellos(bytes: &[u8]) -> usize {
+    let mut hellos = 0;
+    let mut at = 0;
+    while at + 5 <= bytes.len() {
+      match bytes[at] {
+        22 => hellos += 1,
+        23 => break,
+        _ => {}
+      }
+      at += 5 + u16::from_be_bytes([bytes[at + 3], bytes[at + 4]]) as usize;
+    }
+    hellos
+  }
+
   fn listen(config: rustls::ServerConfig) -> SocketAddr {
+    listen_reporting(config, None)
+  }
+
+  fn listen_reporting(config: rustls::ServerConfig, report: Option<std::sync::mpsc::Sender<Handshake>>) -> SocketAddr {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -438,8 +517,13 @@ mod tls {
         loop {
           let (sock, _) = listener.accept().await.unwrap();
           let acceptor = acceptor.clone();
+          let report = report.clone();
           tokio::spawn(async move {
-            let Ok(tls) = acceptor.accept(sock).await else { return };
+            let Ok(tls) = acceptor.accept(Recording { socket: sock, read: Vec::new() }).await else { return };
+            if let Some(report) = report {
+              let (io, conn) = tls.get_ref();
+              let _ = report.send(Handshake { group: conn.negotiated_key_exchange_group().map(|group| group.name()), client_hellos: client_hellos(&io.read) });
+            }
             if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
               h2c::serve(tls).await;
             } else {
@@ -510,6 +594,53 @@ async fn tls_falls_back_to_http1() {
     assert_eq!(r.version(), Version::HTTP_11);
     assert_eq!(r.text().await.unwrap(), "hello");
   }
+}
+
+/// The handshake a server on `groups` saw from a client with `post_quantum` set, after a request through it.
+fn handshake_with(groups: &[rustls::NamedGroup], post_quantum: bool) -> tls::Handshake {
+  let s = tls::reporting_server(groups);
+  let client = SyncClient::builder().add_root_certificate(s.root.clone()).post_quantum(post_quantum).build_sync().unwrap();
+  let r = client.get(format!("https://localhost:{}/", s.addr.port())).send().unwrap();
+  assert_eq!(r.text().unwrap(), "hello");
+  s.handshakes.recv_timeout(Duration::from_secs(5)).unwrap()
+}
+
+#[test]
+fn tls_agrees_x25519mlkem768_with_a_server_that_offers_it() {
+  use rustls::NamedGroup::{X25519, X25519MLKEM768};
+  let h = handshake_with(&[X25519MLKEM768, X25519], true);
+  assert_eq!((h.group, h.client_hellos), (Some(X25519MLKEM768), 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_agrees_x25519mlkem768_with_a_server_that_offers_it_async() {
+  use rustls::NamedGroup::{X25519, X25519MLKEM768};
+  let s = tls::reporting_server(&[X25519MLKEM768, X25519]);
+  let client = AsyncClient::builder().add_root_certificate(s.root.clone()).build_async().unwrap();
+  let r = client.get(format!("https://localhost:{}/", s.addr.port())).send().await.unwrap();
+  assert_eq!(r.text().await.unwrap(), "hello");
+  let h = s.handshakes.recv_timeout(Duration::from_secs(5)).unwrap();
+  assert_eq!((h.group, h.client_hellos), (Some(X25519MLKEM768), 1));
+}
+
+#[test]
+fn tls_agrees_x25519_with_a_server_without_the_hybrid_in_one_client_hello() {
+  use rustls::NamedGroup::{X25519, secp256r1};
+  let h = handshake_with(&[X25519, secp256r1], true);
+  assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
+}
+
+#[test]
+fn tls_with_post_quantum_off_agrees_x25519_with_a_server_that_offers_the_hybrid() {
+  use rustls::NamedGroup::{X25519, X25519MLKEM768};
+  let h = handshake_with(&[X25519MLKEM768, X25519], false);
+  assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
+}
+
+#[test]
+fn the_reporting_server_counts_the_second_client_hello_after_a_hello_retry() {
+  let h = handshake_with(&[rustls::NamedGroup::secp384r1], true);
+  assert_eq!((h.group, h.client_hellos), (Some(rustls::NamedGroup::secp384r1), 2));
 }
 
 #[test]
