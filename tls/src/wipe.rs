@@ -8,7 +8,7 @@ const REGION: usize = 64 << 10;
 const REGION: usize = 384 << 10;
 
 /// Runs `op`, then overwrites the stack region `op` ran in.
-/// libcrux does not wipe its stack frames, which hold the key generation seed, the decapsulation key and the ML-KEM shared secret.
+/// libcrux does not wipe its stack frames, which hold the key generation seed, the decapsulation key, the encapsulation randomness and the ML-KEM shared secret.
 pub(crate) fn scrubbed<T>(op: impl FnOnce() -> T) -> T {
   let out = run(op);
   scrub();

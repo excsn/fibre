@@ -30,11 +30,7 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 #[derive(Debug)]
 struct X25519MlKem768;
 
-impl SupportedKxGroup for X25519MlKem768 {
-  fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-    Ok(Active::start()?)
-  }
-
+impl X25519MlKem768 {
   fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
     if client_share.len() != ENCAPSULATION_KEY_LEN + X25519_LEN {
       return Err(INVALID_KEY_SHARE);
@@ -52,6 +48,16 @@ impl SupportedKxGroup for X25519MlKem768 {
       pub_key: [ciphertext.as_ref(), &classical.pub_key[..]].concat(),
       secret: SharedSecret::from([&post_quantum[..], classical.secret.secret_bytes()].concat()),
     })
+  }
+}
+
+impl SupportedKxGroup for X25519MlKem768 {
+  fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
+    Ok(Active::start()?)
+  }
+
+  fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
+    scrubbed(|| X25519MlKem768::start_and_complete(self, client_share))
   }
 
   fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
@@ -242,5 +248,13 @@ mod tests {
     let secret = ActiveKeyExchange::complete(client, &server.pub_key).unwrap();
     let post_quantum = secret.secret_bytes()[..32].to_vec();
     assert_eq!((left_behind(&key), left_behind(&post_quantum)), (0, 0));
+  }
+
+  #[test]
+  fn the_server_side_leaves_no_copy_of_either_secret_on_the_stack() {
+    let client = REFERENCE.start().unwrap();
+    let server = X25519MLKEM768.start_and_complete(client.pub_key()).unwrap();
+    let (post_quantum, classical) = server.secret.secret_bytes().split_at(32);
+    assert_eq!((left_behind(post_quantum), left_behind(classical)), (0, 0));
   }
 }
