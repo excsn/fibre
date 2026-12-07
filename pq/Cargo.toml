@@ -1,0 +1,29 @@
+[package]
+name = "fibre_pq"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+authors = ["Excerion Sun <dev@excsn.com>"]
+
+description = "X25519MLKEM768, the hybrid post-quantum TLS key exchange, for rustls on ring: ring's X25519 beside libcrux's ML-KEM-768."
+repository = "https://github.com/excsn/fibre"
+readme = "README.md"
+keywords = ["rustls", "ml-kem", "post-quantum", "tls", "x25519"]
+categories = ["cryptography", "network-programming"]
+
+include = [
+  "/src/**/*.rs",
+  "/Cargo.toml",
+  "/LICENSE",
+  "/README.md",
+  "/README.USAGE.md",
+  "/API_REFERENCE.md",
+]
+
+[dependencies]
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+zeroize = "1.8.2"
+
+[dev-dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "ring", "std"] }
