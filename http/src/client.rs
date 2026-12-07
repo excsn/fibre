@@ -297,7 +297,7 @@ impl ClientBuilder {
       for der in &self.roots {
         store.add(rustls::pki_types::CertificateDer::from(der.clone())).map_err(|e| Error::Tls(e.to_string()))?;
       }
-      let provider = if self.post_quantum { fibre_pq::crypto_provider() } else { fibre_pq::classical_crypto_provider() };
+      let provider = if self.post_quantum { fibre_tls::crypto_provider() } else { fibre_tls::classical_crypto_provider() };
       let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?

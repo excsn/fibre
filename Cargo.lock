@@ -1118,7 +1118,7 @@ dependencies = [
  "bytes",
  "cookie_store",
  "fibre",
- "fibre_pq",
+ "fibre_tls",
  "flate2",
  "futures-core",
  "futures-util",
@@ -1200,15 +1200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fibre_pq"
-version = "0.1.0"
-dependencies = [
- "libcrux-ml-kem",
- "rustls",
- "zeroize",
-]
-
-[[package]]
 name = "fibre_shuttle"
 version = "0.1.0"
 dependencies = [
@@ -1237,6 +1228,15 @@ dependencies = [
  "fibre",
  "futures-executor",
  "tokio",
+]
+
+[[package]]
+name = "fibre_tls"
+version = "0.1.0"
+dependencies = [
+ "libcrux-ml-kem",
+ "rustls",
+ "zeroize",
 ]
 
 [[package]]

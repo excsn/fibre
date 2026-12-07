@@ -438,7 +438,7 @@ mod tls {
     pub handshakes: std::sync::mpsc::Receiver<Handshake>,
   }
 
-  /// A server on rustls with aws-lc-rs, an X25519MLKEM768 independent of fibre_pq, preferring `groups` in that order and reporting every handshake.
+  /// A server on rustls with aws-lc-rs, an X25519MLKEM768 independent of fibre_tls, preferring `groups` in that order and reporting every handshake.
   pub fn reporting_server(groups: &[rustls::NamedGroup]) -> ReportingServer {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let root = cert.cert.der().to_vec();

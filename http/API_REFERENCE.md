@@ -37,7 +37,7 @@ An HTTP/1.1, HTTP/2 and HTTP/3 client whose blocking and async handles share one
 | `http1` | yes | HTTP/1.1 through `ureq-proto` |
 | `http2` | yes | HTTP/2 through `h2` |
 | `http3` | no | HTTP/3 over QUIC through `quinn-proto`. Turns on `rustls` |
-| `rustls` | yes | TLS through rustls with the ring provider, offering X25519MLKEM768 first through `fibre_pq` |
+| `rustls` | yes | TLS through rustls with the ring provider, offering X25519MLKEM768 first through `fibre_tls` |
 | `webpki-roots` | yes | The bundled Mozilla root list, for rustls |
 | `native-roots` | no | The OS root store, for rustls |
 | `native-tls` | no | TLS through the platform library. The default TLS when `rustls` is off |

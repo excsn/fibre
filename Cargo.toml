@@ -11,7 +11,7 @@ members = [
   "http",
   "ioc",
   "logging",
-  "pq",
+  "tls",
   "stats",
   "tracing",
 ]
