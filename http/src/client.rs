@@ -236,7 +236,7 @@ impl ClientBuilder {
     self
   }
 
-  /// Whether rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, on by default. An X25519 share goes beside it, so a server without the hybrid agrees X25519 with no extra round trip. Off, rustls offers X25519 first. HTTP/3 follows the same setting. No effect with `use_native_tls`.
+  /// Whether rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, on by default. An X25519 share goes beside it, so a server without the hybrid agrees X25519 with no extra round trip. Off, X25519 is offered first, then ring's other groups. HTTP/3 follows the same setting. No effect with `use_native_tls`.
   #[cfg(feature = "rustls")]
   pub fn post_quantum(mut self, on: bool) -> Self {
     self.post_quantum = on;

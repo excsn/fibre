@@ -26,4 +26,5 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 zeroize = "1.8.2"
 
 [dev-dependencies]
+rcgen = "0.14.10"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "ring", "std"] }

@@ -639,8 +639,8 @@ fn tls_agrees_x25519_with_a_server_that_has_p384_but_no_hybrid_in_one_client_hel
 
 #[test]
 fn tls_with_post_quantum_off_agrees_x25519_with_a_server_that_offers_the_hybrid() {
-  use rustls::NamedGroup::{X25519, X25519MLKEM768};
-  let h = handshake_with(&[X25519MLKEM768, X25519], false);
+  use rustls::NamedGroup::{X25519, X25519MLKEM768, secp384r1};
+  let h = handshake_with(&[X25519MLKEM768, secp384r1, X25519], false);
   assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
 }
 

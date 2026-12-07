@@ -1235,6 +1235,7 @@ name = "fibre_tls"
 version = "0.1.0"
 dependencies = [
  "libcrux-ml-kem",
+ "rcgen",
  "rustls",
  "zeroize",
 ]
