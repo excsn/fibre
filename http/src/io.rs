@@ -113,11 +113,22 @@ impl Io {
       #[cfg(feature = "rustls")]
       Io::Tls(t) => {
         let tls = &mut t.1;
-        if !pending.is_empty() {
-          tls.writer().write_all(pending)?;
-          pending.clear();
-        }
         let mut out = Vec::new();
+        let mut from = 0;
+        // rustls holds at most its buffer limit of ciphertext, 64 KiB by default, so plaintext goes in a piece at a
+        // time with the ciphertext taken out between pieces.
+        while from < pending.len() {
+          let taken = tls.writer().write(&pending[from..])?;
+          from += taken;
+          let drained = tls.wants_write();
+          while tls.wants_write() {
+            tls.write_tls(&mut out)?;
+          }
+          if taken == 0 && !drained {
+            return Err(io::ErrorKind::WriteZero.into());
+          }
+        }
+        pending.clear();
         while tls.wants_write() {
           tls.write_tls(&mut out)?;
         }

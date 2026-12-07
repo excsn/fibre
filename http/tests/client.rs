@@ -483,6 +483,24 @@ fn tls_negotiates_http2() {
   assert_eq!(r.text().unwrap(), "hello");
 }
 
+#[test]
+fn tls_sends_a_body_larger_than_the_tls_send_buffer() {
+  let s = tls::server(&[b"h2", b"http/1.1"]);
+  let client = SyncClient::builder().add_root_certificate(s.root.clone()).build_sync().unwrap();
+  let up: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+  let echoed = client.post(format!("https://localhost:{}/echo", s.addr.port())).body(up.clone()).send().unwrap().bytes().unwrap();
+  assert_eq!(echoed.as_ref(), up.as_slice());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_sends_a_body_larger_than_the_tls_send_buffer_async() {
+  let s = tls::server(&[b"h2", b"http/1.1"]);
+  let client = AsyncClient::builder().add_root_certificate(s.root.clone()).build_async().unwrap();
+  let up: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+  let echoed = client.post(format!("https://localhost:{}/echo", s.addr.port())).body(up.clone()).send().await.unwrap().bytes().await.unwrap();
+  assert_eq!(echoed.as_ref(), up.as_slice());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_falls_back_to_http1() {
   let s = tls::server(&[b"http/1.1"]);
