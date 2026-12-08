@@ -39,7 +39,7 @@ HTTP/3 against a local quinn and h3 server, with the h3 crate on quinn as the ot
 - HTTP/2 keepalive pings.
 - One pool across clients and modes, with per-origin limits and idle expiry.
 - HTTP proxies with `CONNECT` for HTTPS.
-- rustls by default, native-tls optional, with client certificates for mutual TLS.
+- rustls by default, offering the post-quantum key exchange X25519MLKEM768 first through [fibre_tls](https://crates.io/crates/fibre_tls). native-tls optional. Client certificates for mutual TLS.
 - Per-request deadlines, browser-style redirects and safe retries.
 - Streamed request bodies and `Expect: 100-continue`.
 
