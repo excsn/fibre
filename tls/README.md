@@ -2,7 +2,7 @@
 
 Hybrid post-quantum key exchange for rustls on the ring provider.
 
-fibre_tls adds X25519MLKEM768 to rustls's ring provider. It is the hybrid key exchange from draft-ietf-tls-ecdhe-mlkem that browsers and the major CDNs already agree. ring has no ML-KEM, so the post-quantum half comes from libcrux's formally verified ML-KEM-768 and the classical half is ring's own X25519.
+fibre_tls adds X25519MLKEM768 to rustls's ring provider. It is the hybrid key exchange from RFC 10024 that browsers and the major CDNs already agree. ring has no ML-KEM, so the post-quantum half comes from libcrux's ML-KEM-768, whose core arithmetic is formally verified. The classical half is ring's own X25519.
 
 ## Why Fibre TLS
 

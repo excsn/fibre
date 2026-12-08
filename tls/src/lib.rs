@@ -1,5 +1,5 @@
 //! X25519MLKEM768, the hybrid post-quantum key exchange of
-//! draft-ietf-tls-ecdhe-mlkem, as a rustls group on ring: ring's X25519 beside
+//! RFC 10024, as a rustls group on ring: ring's X25519 beside
 //! libcrux's ML-KEM-768.
 //!
 //! [`crypto_provider`] is rustls' ring provider with the group offered first and X25519 second.

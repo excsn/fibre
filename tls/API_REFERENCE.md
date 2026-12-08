@@ -29,7 +29,7 @@ rustls's ring provider with X25519 offered first and no hybrid group.
 
 ### X25519MLKEM768
 
-The hybrid group of draft-ietf-tls-ecdhe-mlkem, `NamedGroup::X25519MLKEM768` (0x11EC).
+The hybrid group of RFC 10024, `NamedGroup::X25519MLKEM768` (0x11EC).
 
 * `pub static X25519MLKEM768: &dyn rustls::crypto::SupportedKxGroup`
 * TLS 1.3 only: `usable_for_version` is `false` for every other version.
