@@ -329,6 +329,14 @@ if tokio::time::timeout(std::time::Duration::from_secs(30), server.closed()).awa
 
 HTTP/1.1 sends `Connection: close` on the response in flight. HTTP/2 and HTTP/3 send GOAWAY, so a client sends its next request elsewhere.
 
+One HTTP/3 socket can be shut down on its own, for an address that is going away. `serve_udp_until` shuts that socket down when its future completes and leaves the others serving:
+
+```rust
+let stop = tokio_util::sync::CancellationToken::new();
+server.serve_udp_until(std::net::UdpSocket::bind("192.0.2.10:443")?, stop.clone().cancelled_owned())?;
+stop.cancel();
+```
+
 ## Driving an Engine Yourself
 
 The engines are public for drivers of your own. Feed bytes in, answer `Event::Request` and send what lands in `out.net`:

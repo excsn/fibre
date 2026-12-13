@@ -206,15 +206,34 @@ impl<H: Handler> Server<H> {
   /// Serves HTTP/3 on `socket` in a task on the current tokio runtime. Needs `tls`. Returns the address it listens on.
   #[cfg(feature = "http3")]
   pub fn serve_udp(&self, socket: UdpSocket) -> Result<SocketAddr, Error> {
+    self.serve_udp_until(socket, std::future::pending())
+  }
+
+  /// [`serve_udp`](Self::serve_udp) until `stop` completes. Then this socket alone shuts down as `shutdown` would: its connections get GOAWAY, and the socket closes once they have finished.
+  #[cfg(feature = "http3")]
+  pub fn serve_udp_until(&self, socket: UdpSocket, stop: impl std::future::Future<Output = ()> + Send + 'static) -> Result<SocketAddr, Error> {
     let tls = self.inner.tls.clone().ok_or_else(|| Error::Tls("HTTP/3 needs a TLS configuration".into()))?;
     socket.set_nonblocking(true)?;
     let addr = socket.local_addr()?;
     let endpoint = crate::h3::Endpoint::per_connection(tls.quic()?, self.inner.on_handshake_failure.clone());
     let task = Task::new(&self.inner);
-    let stop = self.inner.stop.subscribe();
+    let (socket_stop, socket_stopped) = watch::channel(false);
+    let mut server_stop = self.inner.stop.subscribe();
     let handler = self.inner.handler.clone();
     tokio::spawn(async move {
-      crate::quic::run_quic(endpoint, socket, handler, stop).await;
+      let quic = crate::quic::run_quic(endpoint, socket, handler, socket_stopped);
+      let stop_either = async {
+        tokio::select! {
+          _ = stop => {}
+          _ = server_stop.wait_for(|stopped| *stopped) => {}
+        }
+        let _ = socket_stop.send(true);
+        std::future::pending::<()>().await
+      };
+      tokio::select! {
+        _ = quic => {}
+        _ = stop_either => {}
+      }
       drop(task);
     });
     Ok(addr)

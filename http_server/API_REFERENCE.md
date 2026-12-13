@@ -51,6 +51,7 @@ A server answering every request with one handler. `Clone` shares it. Serving sp
 * `pub fn bind_tcp(&self, addr: impl ToSocketAddrs) -> Result<SocketAddr, Error>`
 * `pub async fn serve_connection(&self, sock: tokio::net::TcpStream, peer: SocketAddr, local: SocketAddr)`: serves one connection accepted elsewhere until it closes, with the TLS handshake when the builder has `tls`. Handlers see `peer` and `local` as its addresses. Counted by `closed` and `running`. After `shutdown` the connection is dropped at once.
 * `pub fn serve_udp(&self, socket: UdpSocket) -> Result<SocketAddr, Error>`: under `http3`. HTTP/3 on `socket`. `Error::Tls` without `tls`.
+* `pub fn serve_udp_until(&self, socket: UdpSocket, stop: impl Future<Output = ()> + Send + 'static) -> Result<SocketAddr, Error>`: under `http3`. `serve_udp` until `stop` completes, then this socket alone shuts down as `shutdown` would and closes once its connections finish.
 * `pub fn bind_udp(&self, addr: impl ToSocketAddrs) -> Result<SocketAddr, Error>`: under `http3`.
 * `pub fn shutdown(&self)`: stops every accept loop. Each connection takes no new request and closes once its requests in flight finish: HTTP/1.1 after the current response, which carries `Connection: close`; HTTP/2 and HTTP/3 after a GOAWAY.
 * `pub async fn closed(&self)`: returns once every accept loop and connection has ended.
