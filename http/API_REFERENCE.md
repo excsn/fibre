@@ -218,6 +218,8 @@ A protocol engine: bytes or datagrams in, events and bytes or datagrams out, no 
 
 ### Engine types
 
+`ExchangeId`, `Input`, `NetAction`, `RequestHead` and `ResponseHead` are re-exported from `fibre_http_core::engine`.
+
 * `ExchangeId(pub u64)`
 * `Input<'a>`: `Stream(&'a mut BytesMut)` or `Datagram(BytesMut)`. `#[non_exhaustive]`. A stream engine is called with an empty `Stream` after `consumed`.
 * `Capacity`: `Unique { available: bool }` or `Shared { open: usize, max: usize }`. `#[non_exhaustive]`.
@@ -227,7 +229,7 @@ A protocol engine: bytes or datagrams in, events and bytes or datagrams out, no 
 * `NetAction`: `Send(Bytes)`, `Datagram(Bytes)`, `Flush`, `Close`. `#[non_exhaustive]`. `Datagram` is one UDP datagram.
 * `Event`: `Informational(ResponseHead)`, `Head(ResponseHead)`, `Data(Bytes)`, `Trailers(HeaderMap)`, `End`, `Reset(Error)`, `Writable`. `#[non_exhaustive]`.
 * `ConnEvent`: `GoingAway`, `Closed(Option<Error>)`. `#[non_exhaustive]`.
-* `Output { net, events, conn }`: `pub fn is_empty(&self) -> bool`.
+* `pub type Output = fibre_http_core::engine::Output<Event, ConnEvent>`: `{ net, events, conn }`, `pub fn is_empty(&self) -> bool`.
 
 ### `h1::Engine`
 

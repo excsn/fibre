@@ -1,6 +1,6 @@
 //! QPACK field sections with the static table only.
 //!
-//! An endpoint that advertises a dynamic table capacity of 0 gets field sections that use only the static table and literals (RFC 9204 section 3.2.3), and it encodes its own the same way.
+//! An endpoint that advertises a dynamic table capacity of 0 gets field sections that use only the static table and literals (RFC 9204 section 3.2.3). It encodes its own the same way.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

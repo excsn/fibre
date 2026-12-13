@@ -42,6 +42,7 @@ HTTP/3 against a local quinn and h3 server, with the h3 crate on quinn as the ot
 - rustls by default, offering the post-quantum key exchange X25519MLKEM768 first through [fibre_tls](https://crates.io/crates/fibre_tls). native-tls optional. Client certificates for mutual TLS.
 - Per-request deadlines, browser-style redirects and safe retries.
 - Streamed request bodies and `Expect: 100-continue`.
+- Engine types, transports and codec pieces shared with [fibre_http_server](https://crates.io/crates/fibre_http_server) through [fibre_http_core](https://crates.io/crates/fibre_http_core), so a client build compiles no server code.
 
 | Feature | Default |
 |---|---|

@@ -1,6 +1,6 @@
 //! What a protocol engine exchanges with its driver: request and response heads, bytes in and actions out.
 //!
-//! An engine does no I/O and reads no clock. A driver feeds it the bytes it read and the time, and carries out the [`NetAction`]s it returns.
+//! An engine does no I/O and reads no clock. A driver feeds it the bytes it read and the time. The driver carries out the [`NetAction`]s it returns.
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
