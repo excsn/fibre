@@ -58,6 +58,8 @@ impl Engine {
   }
 
   fn with_builder(builder: &Builder) -> Self {
+    let mut builder = builder.clone();
+    builder.enable_connect_protocol();
     let io = MemIo::default();
     let handshake: Handshake = Box::pin(builder.handshake::<MemIo, Bytes>(io.clone()));
     Self { io, handshake: Some(handshake), conn: None, conn_flag: Flag::raised(), exchanges: BTreeMap::new(), next_id: 1, shutting_down: false, closed: false }
@@ -116,7 +118,8 @@ impl Engine {
           self.next_id += 1;
           let (parts, body) = request.into_parts();
           let ended = body.is_end_stream();
-          out.events.push((id, Event::Request(RequestHead { method: parts.method, uri: parts.uri, version: Version::HTTP_2, headers: parts.headers })));
+          let protocol = parts.extensions.get::<::h2::ext::Protocol>().map(|p| p.as_str().to_owned());
+          out.events.push((id, Event::Request(RequestHead { method: parts.method, uri: parts.uri, version: Version::HTTP_2, headers: parts.headers, protocol })));
           if ended {
             out.events.push((id, Event::End));
           }
@@ -169,6 +172,7 @@ impl Engine {
     if let Some(body) = ex.body.as_mut() {
       while !ex.reading_trailers {
         match body.poll_data(&mut cx) {
+          Poll::Ready(Some(Ok(data))) if data.is_empty() => {}
           Poll::Ready(Some(Ok(data))) => out.events.push((id, Event::Data(data))),
           Poll::Ready(Some(Err(e))) => return self.fail_exchange(id, map_error(&e), out),
           Poll::Ready(None) => ex.reading_trailers = true,

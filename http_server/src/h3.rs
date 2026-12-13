@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
 use fibre_http_core::h3::{
-  FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, H3_GENERAL_PROTOCOL_ERROR, H3_NO_ERROR, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, NOT_ON_A_REQUEST, STREAM_CONTROL, control_stream_preface, frame, frame_header, get_varint,
+  FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, H3_GENERAL_PROTOCOL_ERROR, H3_NO_ERROR, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, NOT_ON_A_REQUEST, SETTINGS_ENABLE_CONNECT_PROTOCOL, STREAM_CONTROL, control_stream_preface_with, frame, frame_header, get_varint,
   put_frame_header, put_varint, qpack,
 };
 use http::header::{CONNECTION, TRANSFER_ENCODING, UPGRADE};
@@ -291,7 +291,7 @@ impl Endpoint {
   fn open_control(&mut self, handle: ConnectionHandle) {
     let Some(c) = self.conns.get_mut(&handle) else { return };
     let Some(stream) = c.conn.streams().open(Dir::Uni) else { return };
-    c.control = Some((stream, BytesMut::from(&control_stream_preface()[..])));
+    c.control = Some((stream, BytesMut::from(&control_stream_preface_with(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)])[..])));
     if self.shutting_down {
       go_away(c);
     }
@@ -745,12 +745,13 @@ fn header_value(v: &[u8]) -> Result<HeaderValue, Error> {
   HeaderValue::from_bytes(v).map_err(|_| Error::Protocol("invalid header value".into()))
 }
 
-/// RFC 9114 section 4.3.1: a request carries `:method`, `:scheme` and `:path`, with `:authority` or a Host header.
+/// RFC 9114 section 4.3.1: a request carries `:method`, `:scheme` and `:path`, with `:authority` or a Host header. RFC 9220: an extended CONNECT adds `:protocol` and carries all four.
 fn request_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<RequestHead, Error> {
   let mut method = None;
   let mut scheme = None;
   let mut authority = None;
   let mut path = None;
+  let mut protocol = None;
   let mut headers = HeaderMap::with_capacity(fields.len());
   let invalid = |what: &str| Error::Protocol(format!("invalid {what}"));
   for (n, v) in fields {
@@ -759,6 +760,7 @@ fn request_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<RequestHead, Error> {
       b":scheme" => scheme = Some(Scheme::try_from(v.as_slice()).map_err(|_| invalid(":scheme"))?),
       b":authority" => authority = Some(Authority::try_from(v.as_slice()).map_err(|_| invalid(":authority"))?),
       b":path" => path = Some(v),
+      b":protocol" => protocol = Some(String::from_utf8(v).map_err(|_| invalid(":protocol"))?),
       n if n.first() == Some(&b':') => return Err(Error::Protocol("unknown pseudo-header in a request".into())),
       _ => {
         headers.append(header_name(&n)?, header_value(&v)?);
@@ -766,6 +768,9 @@ fn request_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<RequestHead, Error> {
     }
   }
   let method = method.ok_or_else(|| Error::Protocol("request without :method".into()))?;
+  if protocol.is_some() && (method != Method::CONNECT || scheme.is_none() || authority.is_none()) {
+    return Err(Error::Protocol(":protocol outside an extended CONNECT".into()));
+  }
   let mut uri = Uri::builder();
   if let Some(scheme) = scheme {
     uri = uri.scheme(scheme);
@@ -775,7 +780,7 @@ fn request_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<RequestHead, Error> {
   }
   let path = path.ok_or_else(|| Error::Protocol("request without :path".into()))?;
   let uri = uri.path_and_query(path).build().map_err(|_| invalid(":path"))?;
-  Ok(RequestHead { method, uri, version: Version::HTTP_3, headers })
+  Ok(RequestHead { method, uri, version: Version::HTTP_3, headers, protocol })
 }
 
 /// The HEADERS frame for `head`.
@@ -807,6 +812,9 @@ mod tests {
     assert!(request_head(fields(&[(":method", "GET")])).is_err());
     assert!(request_head(fields(&[(":path", "/")])).is_err());
     assert!(request_head(fields(&[(":method", "GET"), (":path", "/"), (":protocol", "x")])).is_err());
+    let connect = request_head(fields(&[(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "a.test"), (":path", "/chat")])).unwrap();
+    assert_eq!(connect.protocol.as_deref(), Some("websocket"));
+    assert_eq!(connect.uri.path(), "/chat");
   }
 
   #[test]

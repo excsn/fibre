@@ -980,7 +980,7 @@ mod model {
   }
 
   fn head() -> RequestHead {
-    RequestHead { method: Method::GET, uri: "http://model.test/".parse().unwrap(), version: Version::HTTP_2, headers: HeaderMap::new() }
+    RequestHead { method: Method::GET, uri: "http://model.test/".parse().unwrap(), version: Version::HTTP_2, headers: HeaderMap::new(), protocol: None }
   }
 
   fn kind(event: &Event) -> &'static str {

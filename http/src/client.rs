@@ -463,6 +463,7 @@ pub struct RequestBuilder<M> {
   body: ReqBody,
   timeout: Option<Duration>,
   error: Option<Error>,
+  protocol: Option<String>,
   _mode: PhantomData<M>,
 }
 
@@ -470,7 +471,14 @@ impl<M> RequestBuilder<M> {
   fn new(inner: Arc<Inner>, method: Method, url: &str) -> Self {
     let uri = url.parse::<Uri>().map_err(|e| Error::Url(e.to_string()));
     let timeout = inner.timeout;
-    Self { inner, method, uri, headers: HeaderMap::new(), body: ReqBody::Full(Bytes::new()), timeout, error: None, _mode: PhantomData }
+    Self { inner, method, uri, headers: HeaderMap::new(), body: ReqBody::Full(Bytes::new()), timeout, error: None, protocol: None, _mode: PhantomData }
+  }
+
+  /// Sends the request as an extended CONNECT carrying `:protocol`, such as `websocket` (RFC 8441, RFC 9220), and makes its method CONNECT. It needs HTTP/2 or HTTP/3 and the async client. After a 2xx the response body carries the server's bytes and the request body yours, for as long as the stream stays open.
+  pub fn protocol(mut self, protocol: &str) -> Self {
+    self.method = Method::CONNECT;
+    self.protocol = Some(protocol.to_owned());
+    self
   }
 
   pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -580,6 +588,7 @@ impl<M> RequestBuilder<M> {
       }
     }
     let sends_body = match &self.body {
+      _ if self.protocol.is_some() => true,
       ReqBody::Full(b) => !b.is_empty() || matches!(self.method, Method::POST | Method::PUT | Method::PATCH),
       _ => {
         if matches!(self.method, Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS) {
@@ -588,7 +597,7 @@ impl<M> RequestBuilder<M> {
         true
       }
     };
-    if sends_body && !headers.contains_key(CONTENT_LENGTH) {
+    if sends_body && self.protocol.is_none() && !headers.contains_key(CONTENT_LENGTH) {
       if let Some(n) = self.body.length() {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(n));
       }
@@ -596,7 +605,7 @@ impl<M> RequestBuilder<M> {
     let deadline = self.timeout.map(|t| Instant::now() + t);
     let decode = self.inner.decompress && !caller_encoding;
     let caller_cookie = headers.contains_key(http::header::COOKIE);
-    Ok(Prepared { inner: self.inner, method: self.method, uri, headers, body: self.body, sends_body, key, deadline, decode, caller_cookie })
+    Ok(Prepared { inner: self.inner, method: self.method, uri, headers, body: self.body, sends_body, key, deadline, decode, caller_cookie, protocol: self.protocol })
   }
 }
 
@@ -625,6 +634,8 @@ struct Prepared {
   decode: bool,
   /// The caller set `Cookie` themselves, so the store adds none.
   caller_cookie: bool,
+  /// The `:protocol` of an extended CONNECT.
+  protocol: Option<String>,
 }
 
 fn is_redirect(status: StatusCode) -> bool {
@@ -746,7 +757,7 @@ impl Prepared {
         headers.insert(http::header::COOKIE, value);
       }
     }
-    RequestHead { method: self.method.clone(), uri: self.uri.clone(), version, headers }
+    RequestHead { method: self.method.clone(), uri: self.uri.clone(), version, headers, protocol: self.protocol.clone() }
   }
 
   #[cfg(feature = "cookies")]
@@ -947,6 +958,31 @@ fn send_request_body_sync(req: &Prepared, lease: &Lease, id: crate::engine::Exch
   }
 }
 
+/// An extended CONNECT's body, sent while its response is read. A failure resets the exchange, which ends the response too.
+async fn stream_request_body(conn: Arc<crate::conn::Conn>, id: crate::engine::ExchangeId, body: ReqBody) {
+  let sent: Result<(), Error> = async {
+    match body {
+      ReqBody::Full(b) => conn.send_body_async(id, b, true, None).await,
+      ReqBody::Stream(slot, _) => {
+        let mut stream = slot.lock().take().ok_or_else(|| Error::Protocol("the request body was already read".into()))?;
+        loop {
+          match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            Some(Ok(chunk)) if chunk.is_empty() => {}
+            Some(Ok(chunk)) => conn.send_body_async(id, chunk, false, None).await?,
+            Some(Err(e)) => return Err(e.into()),
+            None => return conn.send_body_async(id, Bytes::new(), true, None).await,
+          }
+        }
+      }
+      ReqBody::Reader(..) => Err(Error::Protocol("a reader body needs the blocking client".into())),
+    }
+  }
+  .await;
+  if sent.is_err() {
+    conn.reset(id);
+  }
+}
+
 async fn send_request_body_async(req: &Prepared, lease: &Lease, id: crate::engine::ExchangeId) -> Result<(), Error> {
   match &req.body {
     ReqBody::Full(b) => lease.conn.send_body_async(id, b.clone(), true, req.deadline).await,
@@ -966,6 +1002,10 @@ async fn send_request_body_async(req: &Prepared, lease: &Lease, id: crate::engin
 }
 
 fn attempt_sync(req: &Prepared, lease: Lease) -> Attempt {
+  if req.protocol.is_some() {
+    lease.release();
+    return Attempt::Fail(Error::Protocol("an extended CONNECT needs the async client".into()));
+  }
   let head = req.head(lease.conn.proto);
   let result = lease.conn.open_sync(head);
   let (lease, id) = match opened(req, lease, result) {
@@ -1009,13 +1049,19 @@ fn attempt_sync(req: &Prepared, lease: Lease) -> Attempt {
 }
 
 async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
+  if req.protocol.is_some() && lease.conn.proto == Proto::H1 {
+    lease.release();
+    return Attempt::Fail(Error::Protocol("an extended CONNECT needs HTTP/2 or HTTP/3".into()));
+  }
   let head = req.head(lease.conn.proto);
   let result = lease.conn.open_async(head).await;
   let (lease, id) = match opened(req, lease, result) {
     Ok(pair) => pair,
     Err(a) => return a,
   };
-  if req.sends_body {
+  if req.protocol.is_some() {
+    tokio::spawn(stream_request_body(lease.conn.clone(), id, req.body.clone()));
+  } else if req.sends_body {
     if let Err(e) = send_request_body_async(req, &lease, id).await {
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);

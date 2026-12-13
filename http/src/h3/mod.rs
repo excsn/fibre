@@ -454,6 +454,9 @@ fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<ResponseHead, Error>
 }
 
 fn has_body(head: &RequestHead) -> bool {
+  if head.protocol.is_some() {
+    return true;
+  }
   match head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
     Some(n) => n > 0,
     None => matches!(head.method, Method::POST | Method::PUT | Method::PATCH),
@@ -467,6 +470,9 @@ fn request_frame(head: &RequestHead) -> Vec<u8> {
   let mut block = Vec::with_capacity(64 + authority.len() + path.len());
   qpack::begin(&mut block);
   qpack::field(&mut block, ":method", head.method.as_str().as_bytes());
+  if let Some(protocol) = head.protocol.as_deref() {
+    qpack::field(&mut block, ":protocol", protocol.as_bytes());
+  }
   qpack::field(&mut block, ":scheme", head.uri.scheme_str().unwrap_or("https").as_bytes());
   qpack::field(&mut block, ":authority", authority.as_bytes());
   qpack::field(&mut block, ":path", path.as_bytes());
@@ -629,7 +635,7 @@ mod tests {
     headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert(HOST, HeaderValue::from_static("other.test"));
     headers.insert("x-a", HeaderValue::from_static("1"));
-    let head = RequestHead { method: Method::POST, uri: "https://example.test:8443/p?q=1".parse().unwrap(), version: Version::HTTP_3, headers };
+    let head = RequestHead { method: Method::POST, uri: "https://example.test:8443/p?q=1".parse().unwrap(), version: Version::HTTP_3, headers, protocol: None };
     let frame = request_frame(&head);
     let mut b = &frame[..];
     assert_eq!(get_varint(&mut b), Some(FRAME_HEADERS));

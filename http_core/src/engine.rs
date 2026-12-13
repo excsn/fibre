@@ -15,6 +15,8 @@ pub struct RequestHead {
   pub uri: Uri,
   pub version: Version,
   pub headers: HeaderMap,
+  /// The `:protocol` of an extended CONNECT over HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220), such as `websocket`.
+  pub protocol: Option<String>,
 }
 
 #[derive(Debug, Clone)]

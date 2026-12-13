@@ -61,11 +61,25 @@ pub fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
   out
 }
 
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220): 1 lets the peer send an extended CONNECT.
+pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+
 /// The control stream's opening bytes: its stream type and an empty SETTINGS frame, which leaves every setting at its default, the QPACK dynamic table capacity of 0 included.
 pub fn control_stream_preface() -> Vec<u8> {
-  let mut out = Vec::with_capacity(3);
+  control_stream_preface_with(&[])
+}
+
+/// The control stream's opening bytes with a SETTINGS frame carrying `settings` as identifier and value pairs. Those left out keep their defaults.
+pub fn control_stream_preface_with(settings: &[(u64, u64)]) -> Vec<u8> {
+  let mut payload = Vec::new();
+  for (id, value) in settings {
+    put_varint(&mut payload, *id);
+    put_varint(&mut payload, *value);
+  }
+  let mut out = Vec::with_capacity(3 + payload.len());
   put_varint(&mut out, STREAM_CONTROL);
-  put_frame_header(&mut out, FRAME_SETTINGS, 0);
+  put_frame_header(&mut out, FRAME_SETTINGS, payload.len());
+  out.extend_from_slice(&payload);
   out
 }
 

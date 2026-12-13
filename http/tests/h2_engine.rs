@@ -154,7 +154,7 @@ impl Harness {
     for (k, v) in headers {
       map.append(http::HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
     }
-    let head = RequestHead { method, uri: format!("https://example.test{path}").parse().unwrap(), version: Version::HTTP_2, headers: map };
+    let head = RequestHead { method, uri: format!("https://example.test{path}").parse().unwrap(), version: Version::HTTP_2, headers: map, protocol: None };
     self.engine.open(head, std::time::Instant::now(), &mut self.out)
   }
 

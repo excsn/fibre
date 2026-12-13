@@ -55,7 +55,7 @@ One request and its response on a connection.
 
 ### `RequestHead`
 
-* `pub struct RequestHead { pub method: Method, pub uri: Uri, pub version: Version, pub headers: HeaderMap }`
+* `pub struct RequestHead { pub method: Method, pub uri: Uri, pub version: Version, pub headers: HeaderMap, pub protocol: Option<String> }`: `protocol` is the `:protocol` of an extended CONNECT over HTTP/2 or HTTP/3, such as `websocket`.
 
 ### `ResponseHead`
 
@@ -219,6 +219,8 @@ Module `h3`, under `http3`.
 * `pub fn frame(kind: u64, payload: &[u8]) -> Vec<u8>`
 * `pub fn frame_header(b: &[u8]) -> Option<(u64, u64, usize)>`: type, payload length and header length. `None` until the header is whole.
 * `pub fn control_stream_preface() -> Vec<u8>`: the control stream type and an empty SETTINGS frame.
+* `pub fn control_stream_preface_with(settings: &[(u64, u64)]) -> Vec<u8>`: the same with a SETTINGS frame carrying `settings`.
+* `pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64`: 0x08, RFC 9220.
 
 ### `qpack`
 

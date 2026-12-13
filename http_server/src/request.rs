@@ -103,6 +103,11 @@ impl Request {
     self.head.version
   }
 
+  /// The `:protocol` of an extended CONNECT over HTTP/2 or HTTP/3, such as `websocket`. Answering it 200 opens a stream: the request body carries the client's bytes and the response body carries yours.
+  pub fn protocol(&self) -> Option<&str> {
+    self.head.protocol.as_deref()
+  }
+
   pub fn headers(&self) -> &HeaderMap {
     &self.head.headers
   }

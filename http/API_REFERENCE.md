@@ -110,6 +110,7 @@ Unless `proxy` or `no_proxy` is called, the proxies come from `http_proxy`, `htt
 One request, sent with `send`.
 
 * `pub fn header(self, name: &str, value: &str) -> Self`: appends. An invalid name or value fails at `send`.
+* `pub fn protocol(self, protocol: &str) -> Self`: an extended CONNECT carrying `:protocol`, such as `websocket`, over HTTP/2 or HTTP/3 from the async client. The method becomes CONNECT. The request body is sent while the response is read, so after a 2xx both bodies stay open as a stream.
 * `pub fn query<K: AsRef<str>, V: AsRef<str>>(self, pairs: &[(K, V)]) -> Self`: appends form-encoded pairs to the URL's query.
 * `pub fn body(self, body: impl Into<Bytes>) -> Self`
 * `pub fn form<K: AsRef<str>, V: AsRef<str>>(self, pairs: &[(K, V)]) -> Self`: sets `Content-Type: application/x-www-form-urlencoded` unless one is set.

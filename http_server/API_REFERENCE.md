@@ -113,6 +113,7 @@ The connection a request arrived on. `Clone`.
 * `pub fn cert_names(&self) -> &[String]`: the DNS names of the certificate presented, lowercase. Empty without TLS.
 * `pub fn covers(&self, host: &str) -> bool`: an exact name or a `*.` wildcard matching one label. `false` without TLS.
 * `pub fn version(&self) -> Version`: `HTTP_11`, `HTTP_2` or `HTTP_3`.
+* `pub fn protocol(&self) -> Option<&str>`: the `:protocol` of an extended CONNECT over HTTP/2 or HTTP/3, such as `websocket`. The server announces extended CONNECT on both.
 * `pub fn is_tls(&self) -> bool`
 
 ## 4. Responses

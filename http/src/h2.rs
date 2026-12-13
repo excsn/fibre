@@ -199,6 +199,7 @@ impl Engine {
     if let Some(body) = ex.body.as_mut() {
       while !ex.reading_trailers {
         match body.poll_data(&mut cx) {
+          Poll::Ready(Some(Ok(data))) if data.is_empty() => {}
           Poll::Ready(Some(Ok(data))) => out.events.push((id, Event::Data(data))),
           Poll::Ready(Some(Err(e))) => return self.fail_exchange(id, e, out),
           Poll::Ready(None) => ex.reading_trailers = true,
@@ -260,6 +261,9 @@ fn map_error(e: &::h2::Error) -> Error {
 }
 
 fn has_body(head: &RequestHead) -> bool {
+  if head.protocol.is_some() {
+    return true;
+  }
   match head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
     Some(n) => n > 0,
     None => matches!(head.method, Method::POST | Method::PUT | Method::PATCH),
@@ -289,6 +293,9 @@ impl engine::Engine for Engine {
     }
     let body = has_body(&head);
     let mut builder = http::Request::builder().method(head.method).uri(head.uri).version(Version::HTTP_2);
+    if let Some(protocol) = head.protocol.as_deref() {
+      builder = builder.extension(::h2::ext::Protocol::from(protocol));
+    }
     if let Some(headers) = builder.headers_mut() {
       *headers = head.headers;
       for name in [CONNECTION, TRANSFER_ENCODING, UPGRADE] {

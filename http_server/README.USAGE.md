@@ -15,6 +15,7 @@ How to serve HTTP/1.1, HTTP/2 and HTTP/3 with fibre_http_server, from a first ha
   * [Streamed bodies](#streamed-bodies)
 * [Routing by Host and Answering 421](#routing-by-host-and-answering-421)
 * [Upgrading an HTTP/1.1 Connection](#upgrading-an-http11-connection)
+* [WebSockets over HTTP/2 and HTTP/3](#websockets-over-http2-and-http3)
 * [Configuring TLS](#configuring-tls)
   * [Certificates that change while serving](#certificates-that-change-while-serving)
   * [Counting failed handshakes](#counting-failed-handshakes)
@@ -214,7 +215,30 @@ async fn tunnel(mut req: Request) -> Response {
 }
 ```
 
-The request body ends when the client closes its side. Ending the response body closes the connection. Any other answer to an upgrade request is an ordinary response and the connection stays HTTP. HTTP/2 and HTTP/3 have no upgrade: browsers open a WebSocket on a separate HTTP/1.1 connection.
+The request body ends when the client closes its side. Ending the response body closes the connection. Any other answer to an upgrade request is an ordinary response and the connection stays HTTP.
+
+## WebSockets over HTTP/2 and HTTP/3
+
+HTTP/2 and HTTP/3 carry a WebSocket on one stream with an extended CONNECT (RFC 8441, RFC 9220). The server announces it. `Request::protocol` names what the client asked for. A 200 opens the stream: the request body carries the client's bytes and the response body carries yours, as in an upgrade:
+
+```rust
+async fn handle(mut req: Request) -> Response {
+  if req.method() != Method::CONNECT || req.protocol() != Some("websocket") {
+    return Response::new(StatusCode::BAD_REQUEST);
+  }
+  let (tx, body) = ResponseBody::channel(4);
+  tokio::spawn(async move {
+    while let Ok(Some(chunk)) = req.body_mut().chunk().await {
+      if tx.send(chunk).await.is_err() {
+        return;
+      }
+    }
+  });
+  Response::ok("").with_body(body)
+}
+```
+
+Ending the response body ends the stream, not the connection.
 
 ## Configuring TLS
 

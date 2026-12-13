@@ -1187,6 +1187,7 @@ dependencies = [
  "fibre_http",
  "fibre_http_core",
  "fibre_tls",
+ "futures-core",
  "h2 0.4.20",
  "http 1.5.0",
  "quinn-proto",
