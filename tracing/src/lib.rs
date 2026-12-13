@@ -174,6 +174,53 @@ fn fresh_trace_id(counter: u64) -> Vec<u8> {
   id
 }
 
+/// Which finished traces reach the listeners and the ring. Judged once, when the root closes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeepPolicy {
+  /// A trace whose root's `fibre.outcome` is one of these is always kept.
+  pub outcomes: Vec<String>,
+  /// A trace whose root was open longer than this is always kept.
+  pub slower_than: Option<Duration>,
+  /// The fraction of every other trace kept, from 0.0 to 1.0, chosen by trace id.
+  pub rest: f64,
+}
+
+impl Default for KeepPolicy {
+  fn default() -> Self {
+    KeepPolicy { outcomes: Vec::new(), slower_than: None, rest: 1.0 }
+  }
+}
+
+impl KeepPolicy {
+  /// Whether a finished trace is kept.
+  pub fn keeps(&self, trace: &Trace) -> bool {
+    if let Some(outcome) = trace.root().and_then(Span::outcome)
+      && self.outcomes.iter().any(|kept| kept == outcome)
+    {
+      return true;
+    }
+    if self.slower_than.is_some_and(|limit| trace.duration > limit) {
+      return true;
+    }
+    self.rest >= 1.0 || unit_of(&trace.trace_id) < self.rest
+  }
+}
+
+/// A trace id mapped to `[0, 1)` by FNV-1a and the SplitMix64 finaliser, both fixed, so every process agrees.
+fn unit_of(trace_id: &[u8]) -> f64 {
+  let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+  for byte in trace_id {
+    hash ^= *byte as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+  }
+  hash ^= hash >> 30;
+  hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  hash ^= hash >> 27;
+  hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+  hash ^= hash >> 31;
+  (hash >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// The handle a caller reads through, and what the layer writes into.
 #[derive(Clone)]
 pub struct Traces {
@@ -188,6 +235,8 @@ struct Inner {
   belongs: Mutex<HashMap<u64, u64>>,
   finished: Mutex<Vec<Trace>>,
   ring: usize,
+  policy: KeepPolicy,
+  dropped: AtomicU64,
   listeners: Mutex<Vec<Arc<dyn Fn(&Trace) + Send + Sync>>>,
 }
 
@@ -230,15 +279,19 @@ impl Traces {
     self.len() == 0
   }
 
+  /// How many finished traces the policy has dropped.
+  pub fn dropped(&self) -> u64 {
+    self.inner.dropped.load(Ordering::Relaxed)
+  }
+
   /// Drops every finished trace. What a test calls between cases.
   pub fn clear(&self) {
     self.inner.finished.lock().clear();
   }
 
-  /// Called with each trace as its root closes, before it enters the ring.
-  /// This is where an exporter goes, and where a caller that wants to keep
-  /// only the slow or failed ones decides, which nothing sampling at span
-  /// start can do.
+  /// Called with each kept trace as its root closes, before it enters the ring.
+  /// This is where an exporter goes. A trace the layer's `KeepPolicy` drops
+  /// never reaches it.
   pub fn on_finish(&self, f: impl Fn(&Trace) + Send + Sync + 'static) {
     self.inner.listeners.lock().push(Arc::new(f));
   }
@@ -253,6 +306,11 @@ pub fn layer() -> (TraceLayer, Traces) {
 /// `layer` with the ring sized. Zero keeps nothing, which is what a process
 /// that only exports wants.
 pub fn with_ring(ring: usize) -> (TraceLayer, Traces) {
+  with_policy(ring, KeepPolicy::default())
+}
+
+/// `with_ring` with a policy deciding which finished traces are kept.
+pub fn with_policy(ring: usize, policy: KeepPolicy) -> (TraceLayer, Traces) {
   let traces = Traces {
     inner: Arc::new(Inner {
       next_id: AtomicU64::new(1),
@@ -260,6 +318,8 @@ pub fn with_ring(ring: usize) -> (TraceLayer, Traces) {
       belongs: Mutex::new(HashMap::new()),
       finished: Mutex::new(Vec::new()),
       ring,
+      policy,
+      dropped: AtomicU64::new(0),
       listeners: Mutex::new(Vec::new()),
     }),
   };
@@ -362,6 +422,10 @@ where
       }
     }
     let trace = Trace { id: held.id, trace_id: held.trace_id, parent_ref: held.parent_ref, started_at: held.started_at, duration: held.started.elapsed(), spans: held.spans };
+    if !self.traces.inner.policy.keeps(&trace) {
+      self.traces.inner.dropped.fetch_add(1, Ordering::Relaxed);
+      return;
+    }
     for listener in self.traces.inner.listeners.lock().iter() {
       listener(&trace);
     }
