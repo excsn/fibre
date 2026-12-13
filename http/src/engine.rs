@@ -63,7 +63,8 @@ pub trait Engine {
   /// Returns how much of `data` was accepted. HTTP/2 flow control can take less than offered.
   fn send_body(&mut self, id: ExchangeId, data: Bytes, end: bool, out: &mut Output) -> usize;
 
-  /// The caller has read `n` body bytes of `id`.
+  /// The caller has read `n` body bytes of `id`. Any output this releases, such as an HTTP/2
+  /// window update, goes into `out` now: the connection runs no turn for it.
   fn consumed(&mut self, id: ExchangeId, n: usize, out: &mut Output);
 
   fn reset(&mut self, id: ExchangeId, out: &mut Output);

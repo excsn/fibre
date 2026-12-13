@@ -99,8 +99,6 @@ pub(crate) struct State {
   /// Output ready for the socket, written by whoever holds `writing`, with the lock released.
   wire: Wire,
   writing: bool,
-  /// Body bytes were consumed since the engine last ran.
-  consumed: bool,
   /// The last turn stopped at `TURN_READ` and the socket may hold more. An async wait would not report it again.
   more: bool,
   out: Output,
@@ -223,9 +221,7 @@ impl State {
     if !got {
       crate::diag::bump(crate::diag::C::EmptyTurn);
     }
-    // After `consumed` the engine runs even with nothing read, so output it deferred, such as an HTTP/2 window update, goes out.
-    if got || self.consumed {
-      self.consumed = false;
+    if got {
       self.engine.on_input(Input::Stream(&mut self.input), now, &mut self.out);
       self.apply();
     }
@@ -256,7 +252,6 @@ impl State {
     if !got {
       crate::diag::bump(crate::diag::C::EmptyTurn);
     }
-    self.consumed = false;
     self.apply();
     self.flush_now();
     Interest { read: true, write: !self.wire.is_empty() && !self.writing }
@@ -303,7 +298,6 @@ impl State {
         Event::Data(b) => {
           let n = b.len();
           self.engine.consumed(id, n, &mut self.out);
-          self.consumed = true;
           self.apply();
           self.flush_now();
         }
@@ -400,7 +394,6 @@ impl Conn {
         pending: BytesMut::new(),
         wire,
         writing: false,
-        consumed: false,
         more: false,
         out: Output::default(),
         slots: HashMap::new(),
