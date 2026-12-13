@@ -7,7 +7,7 @@ use rustls::ffdhe_groups::FfdheGroup;
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion};
 use zeroize::Zeroize;
 
-use crate::wipe::scrubbed;
+use fibre_crypt::wipe::scrubbed;
 
 /// X25519MLKEM768 for rustls: ring's X25519 beside libcrux's ML-KEM-768, TLS 1.3 only.
 ///
@@ -148,7 +148,7 @@ mod tests {
   use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768 as REFERENCE;
 
   use super::*;
-  use crate::wipe::probe::left_behind;
+  use fibre_crypt::wipe::probe::left_behind;
 
   #[test]
   fn the_server_side_and_a_reference_client_hold_the_same_secret() {

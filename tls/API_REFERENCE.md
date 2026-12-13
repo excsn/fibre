@@ -37,7 +37,7 @@ The hybrid group of RFC 10024, `NamedGroup::X25519MLKEM768` (0x11EC).
 * Server share: the 1,088-byte ML-KEM-768 ciphertext, then the 32-byte X25519 share.
 * Shared secret: the 32-byte ML-KEM secret, then the 32-byte X25519 secret.
 * `hybrid_component()` returns the X25519 group and share. The client sends that share separately only when X25519 is in the provider's `kx_groups`.
-* The client's decapsulation key is zeroed on drop. Key generation, encapsulation and decapsulation overwrite the stack they used before returning: 64 KiB in an optimized build, 384 KiB with debug assertions.
+* The client's decapsulation key is zeroed on drop. Key generation, encapsulation and decapsulation overwrite the stack they used before returning, through fibre_crypt's `wipe::scrubbed`: 192 KiB in an optimized build, 384 KiB with debug assertions.
 
 ## 3. Error Handling
 

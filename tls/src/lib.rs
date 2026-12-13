@@ -11,7 +11,6 @@ use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 
 mod kx;
-mod wipe;
 
 pub use kx::X25519MLKEM768;
 

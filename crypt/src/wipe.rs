@@ -1,15 +1,16 @@
+//! Overwriting the stack an operation used, for libraries that leave secrets in dead stack frames. libcrux leaves its keys, seeds and shared secrets there.
+
 use zeroize::Zeroize;
 
 /// Stack bytes overwritten after an operation that handles secrets.
-/// The deepest operation, ML-KEM-768 decapsulation, was measured at 302 KB of stack unoptimized and 25 KB optimized (aarch64, rustc 1.98.1, libcrux-ml-kem 0.0.12).
+/// The deepest operations, measured on aarch64 with rustc 1.98.1: ML-DSA-65 signing (libcrux-ml-dsa 0.0.13) 333 KiB unoptimized, 119 KiB at opt-level 1 and 121 KiB in release; ML-KEM-768 decapsulation (libcrux-ml-kem 0.0.12) 302 KB unoptimized and 25 KB in release.
 #[cfg(not(debug_assertions))]
-const REGION: usize = 64 << 10;
+pub const REGION: usize = 192 << 10;
 #[cfg(debug_assertions)]
-const REGION: usize = 384 << 10;
+pub const REGION: usize = 384 << 10;
 
-/// Runs `op`, then overwrites the stack region `op` ran in.
-/// libcrux does not wipe its stack frames, which hold the key generation seed, the decapsulation key, the encapsulation randomness and the ML-KEM shared secret.
-pub(crate) fn scrubbed<T>(op: impl FnOnce() -> T) -> T {
+/// Runs `op`, then overwrites the `REGION` bytes of stack below the caller that `op` ran in.
+pub fn scrubbed<T>(op: impl FnOnce() -> T) -> T {
   let out = run(op);
   scrub();
   out
@@ -27,13 +28,14 @@ fn scrub() {
   region.zeroize();
 }
 
-#[cfg(test)]
-pub(crate) mod probe {
+/// Reading dead stack, for tests that check a secret is gone. Feature `probe`; never for production.
+#[cfg(any(test, feature = "probe"))]
+pub mod probe {
   use core::hint::black_box;
   use core::ptr::{read_volatile, write_volatile};
 
-  /// Just over the stack the deepest ML-KEM-768 operation was measured to use: 302 KB unoptimized, 26 KB at opt-level 1 and 25 KB in release (aarch64, rustc 1.98.1, libcrux-ml-kem 0.0.12).
-  pub const DEEPEST: usize = if cfg!(debug_assertions) { 320 << 10 } else { 32 << 10 };
+  /// Just over the stack the deepest operation in `REGION`'s list was measured to use at the opt-level these tests build at.
+  pub const DEEPEST: usize = if cfg!(debug_assertions) { 352 << 10 } else { 160 << 10 };
 
   #[inline(never)]
   pub fn fill(word: u64) {

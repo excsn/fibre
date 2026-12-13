@@ -23,6 +23,7 @@ include = [
 [features]
 default = ["sign"]
 sign = ["dep:libcrux-ml-dsa", "dep:ring", "dep:base64"]
+probe = []
 
 [dependencies]
 base64 = { version = "0.22", optional = true }

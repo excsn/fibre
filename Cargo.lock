@@ -1279,6 +1279,7 @@ dependencies = [
 name = "fibre_tls"
 version = "0.1.0"
 dependencies = [
+ "fibre_crypt",
  "libcrux-ml-kem",
  "rcgen",
  "rustls",

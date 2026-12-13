@@ -49,6 +49,15 @@ let again = SigningKey::from_text(&std::fs::read_to_string("publisher.key")?)?;
 
 `to_text` answers a `Zeroizing<String>`, so the copy is wiped when it drops. Give the file mode `0600`.
 
+A verifying key is 1,984 bytes. Where a receiver lists the keys it trusts and the signer sends its key along with the signature, list fingerprints instead and compare:
+
+```rust
+let trusted = ["sha256:6f1c…"];
+let sender = VerifyingKey::from_text(&sent_key)?;
+sender.verify(b"artifact", message, &signature)?;
+assert!(trusted.contains(&sender.fingerprint().as_str()));
+```
+
 ## Choosing a Context
 
 Use one context per purpose, so a signature made for one thing cannot be presented as another.

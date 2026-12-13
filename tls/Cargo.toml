@@ -21,10 +21,12 @@ include = [
 ]
 
 [dependencies]
+fibre_crypt = { version = "0.1", path = "../crypt", default-features = false }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 zeroize = "1.8.2"
 
 [dev-dependencies]
+fibre_crypt = { version = "0.1", path = "../crypt", default-features = false, features = ["probe"] }
 rcgen = "0.14.10"
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "ring", "std"] }

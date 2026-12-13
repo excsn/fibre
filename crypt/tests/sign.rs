@@ -83,3 +83,15 @@ fn a_context_over_255_bytes_is_refused() {
   assert_eq!(key.sign(&[0; 256], b"m"), Err(Error::Context(256)));
   key.sign(&[0; 255], b"m").unwrap();
 }
+
+#[test]
+fn a_fingerprint_is_the_sha256_of_the_key_and_differs_per_key() {
+  let key = SigningKey::generate().unwrap();
+  let fingerprint = key.verifying_key().fingerprint();
+  assert_eq!(fingerprint.len(), 7 + 64);
+  assert!(fingerprint.starts_with("sha256:") && fingerprint[7..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+  let digest = ring::digest::digest(&ring::digest::SHA256, &key.verifying_key().to_bytes());
+  assert_eq!(&fingerprint[7..9], format!("{:02x}", digest.as_ref()[0]));
+  assert_eq!(VerifyingKey::from_text(&key.verifying_key().to_text()).unwrap().fingerprint(), fingerprint);
+  assert_ne!(SigningKey::generate().unwrap().verifying_key().fingerprint(), fingerprint);
+}

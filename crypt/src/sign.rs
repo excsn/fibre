@@ -12,6 +12,8 @@ pub const ALGORITHM: &str = "ed25519-mldsa65";
 pub const PUBLIC_PREFIX: &str = "ed25519-mldsa65:";
 /// The prefix of a signing key's text form: `ed25519-mldsa65-secret:<base64>`.
 pub const SECRET_PREFIX: &str = "ed25519-mldsa65-secret:";
+/// The prefix of a fingerprint: `sha256:<64 hex digits>`.
+pub const FINGERPRINT_PREFIX: &str = "sha256:";
 /// The longest context: ML-DSA's limit.
 pub const MAX_CONTEXT: usize = 255;
 
@@ -36,10 +38,9 @@ pub enum Error {
   Signing(String),
 }
 
-/// A signer's key: an Ed25519 key and an ML-DSA-65 key, each from a 32-byte seed. The seeds and the ML-DSA signing key are zeroed on drop.
+/// A signer's key: an Ed25519 key and an ML-DSA-65 key, each from a 32-byte seed. The seeds and the ML-DSA signing key are zeroed on drop. ring's Ed25519 key pair, which ring never zeroes, is built on the stack for each signature and wiped with it.
 pub struct SigningKey {
   seeds: Zeroizing<[u8; 2 * SEED]>,
-  ed: Ed25519KeyPair,
   ml: Box<MLDSA65SigningKey>,
   verifying: VerifyingKey,
 }
@@ -59,14 +60,17 @@ impl SigningKey {
   }
 
   fn from_seeds(seeds: Zeroizing<[u8; 2 * SEED]>) -> Result<Self, Error> {
-    let ed = Ed25519KeyPair::from_seed_unchecked(&seeds[..SEED]).map_err(|e| Error::Text("Ed25519 seed", e.to_string()))?;
-    let mut ml_seed = Zeroizing::new([0u8; SEED]);
-    ml_seed.copy_from_slice(&seeds[SEED..]);
-    let pair = ml_dsa_65::generate_key_pair(*ml_seed);
-    let mut ed_public = [0u8; ED25519_PUBLIC];
-    ed_public.copy_from_slice(ed.public_key().as_ref());
-    let verifying = VerifyingKey { ed: ed_public, ml: Box::new(pair.verification_key) };
-    Ok(Self { seeds, ed, ml: Box::new(pair.signing_key), verifying })
+    let (ml, verifying) = crate::wipe::scrubbed(|| -> Result<_, Error> {
+      let ed = Ed25519KeyPair::from_seed_unchecked(&seeds[..SEED]).map_err(|e| Error::Text("Ed25519 seed", e.to_string()))?;
+      let mut ml_seed = [0u8; SEED];
+      ml_seed.copy_from_slice(&seeds[SEED..]);
+      let pair = ml_dsa_65::generate_key_pair(ml_seed);
+      ml_seed.zeroize();
+      let mut ed_public = [0u8; ED25519_PUBLIC];
+      ed_public.copy_from_slice(ed.public_key().as_ref());
+      Ok((Box::new(pair.signing_key), VerifyingKey { ed: ed_public, ml: Box::new(pair.verification_key) }))
+    })?;
+    Ok(Self { seeds, ml, verifying })
   }
 
   /// The key from its text form, `ed25519-mldsa65-secret:<base64 of the two seeds>`.
@@ -93,12 +97,14 @@ impl SigningKey {
   /// Signs `message` under `context`, which a verifier has to give the same. Deterministic: the same key, context and message give the same signature, ML-DSA's deterministic variant of FIPS 204.
   pub fn sign(&self, context: &[u8], message: &[u8]) -> Result<Signature, Error> {
     let bound = bound(context, message)?;
-    let ed = self.ed.sign(&bound);
-    let ml = ml_dsa_65::sign(&self.ml, &bound, context, [0u8; SEED]).map_err(|e| Error::Signing(format!("{e:?}")))?;
-    let mut bytes = Vec::with_capacity(Signature::LEN);
-    bytes.extend_from_slice(ed.as_ref());
-    bytes.extend_from_slice(ml.as_slice());
-    Ok(Signature(bytes))
+    crate::wipe::scrubbed(|| {
+      let ed = Ed25519KeyPair::from_seed_unchecked(&self.seeds[..SEED]).map_err(|e| Error::Text("Ed25519 seed", e.to_string()))?;
+      let ml = ml_dsa_65::sign(&self.ml, &bound, context, [0u8; SEED]).map_err(|e| Error::Signing(format!("{e:?}")))?;
+      let mut bytes = Vec::with_capacity(Signature::LEN);
+      bytes.extend_from_slice(ed.sign(&bound).as_ref());
+      bytes.extend_from_slice(ml.as_slice());
+      Ok(Signature(bytes))
+    })
   }
 }
 
@@ -155,6 +161,13 @@ impl VerifyingKey {
     format!("{PUBLIC_PREFIX}{}", STANDARD.encode(self.to_bytes()))
   }
 
+  /// `sha256:` and the SHA-256 of the key's bytes in hex, 71 characters: what a list of trusted keys holds in place of the 1,984-byte key.
+  pub fn fingerprint(&self) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, &self.to_bytes());
+    let hex: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{FINGERPRINT_PREFIX}{hex}")
+  }
+
   /// Whether `signature` is this key's over `message` under `context`. Both halves have to verify.
   pub fn verify(&self, context: &[u8], message: &[u8], signature: &Signature) -> Result<(), Error> {
     let bound = bound(context, message)?;
@@ -204,4 +217,32 @@ fn bound(context: &[u8], message: &[u8]) -> Result<Vec<u8>, Error> {
   bytes.extend_from_slice(context);
   bytes.extend_from_slice(message);
   Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::wipe::probe::{fill, left_behind};
+
+  /// The ML-DSA signing key's K, bytes 32 to 64, which FIPS 204 keeps secret, and the Ed25519 seed.
+  fn secrets(key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
+    (key.ml.as_slice()[32..64].to_vec(), key.seeds[..SEED].to_vec())
+  }
+
+  #[test]
+  fn signing_leaves_no_secret_in_dead_stack() {
+    let key = SigningKey::generate().unwrap();
+    let (k, seed) = secrets(&key);
+    fill(0);
+    key.sign(b"c", b"m").unwrap();
+    assert_eq!((left_behind(&k), left_behind(&seed)), (0, 0));
+  }
+
+  #[test]
+  fn making_a_key_leaves_no_secret_in_dead_stack() {
+    fill(0);
+    let key = SigningKey::from_text(&SigningKey::generate().unwrap().to_text()).unwrap();
+    let (k, seed) = secrets(&key);
+    assert_eq!((left_behind(&k), left_behind(&seed)), (0, 0));
+  }
 }
