@@ -295,8 +295,9 @@ fn the_deadline_covers_a_stalled_body() {
     stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc").unwrap();
     std::thread::sleep(Duration::from_secs(5));
   });
+  let client = SyncClient::new();
   let started = Instant::now();
-  let r = SyncClient::new().get(format!("http://{addr}/")).timeout(Duration::from_millis(300)).send().unwrap();
+  let r = client.get(format!("http://{addr}/")).timeout(Duration::from_millis(300)).send().unwrap();
   assert!(matches!(r.bytes(), Err(Error::Timeout)));
   assert!(started.elapsed() < Duration::from_secs(2));
 }
@@ -330,8 +331,9 @@ fn the_deadline_covers_a_request_body_the_server_does_not_read() {
     std::thread::sleep(Duration::from_secs(5));
     drop(held);
   });
+  let client = SyncClient::new();
   let started = Instant::now();
-  let r = SyncClient::new().post(format!("http://{addr}/")).body(vec![0u8; 64 * 1024 * 1024]).timeout(Duration::from_millis(500)).send();
+  let r = client.post(format!("http://{addr}/")).body(vec![0u8; 64 * 1024 * 1024]).timeout(Duration::from_millis(500)).send();
   assert!(matches!(r, Err(Error::Timeout)), "{:?}", r.err());
   assert!(started.elapsed() < Duration::from_secs(3));
 }
@@ -560,8 +562,9 @@ fn expect_server(answer: bool) -> SocketAddr {
 #[test]
 fn expect_continue_sends_the_body_once_the_server_says_100() {
   let addr = expect_server(true);
+  let client = SyncClient::new();
   let started = Instant::now();
-  let r = SyncClient::new().post(format!("http://{addr}/")).header("expect", "100-continue").body("payload").send().unwrap();
+  let r = client.post(format!("http://{addr}/")).header("expect", "100-continue").body("payload").send().unwrap();
   assert_eq!(r.text().unwrap(), "payload");
   assert!(started.elapsed() < Duration::from_millis(800), "{:?}", started.elapsed());
 }
@@ -569,8 +572,9 @@ fn expect_continue_sends_the_body_once_the_server_says_100() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expect_continue_sends_the_body_after_the_wait_when_no_100_comes() {
   let addr = expect_server(false);
+  let client = AsyncClient::new();
   let started = Instant::now();
-  let r = AsyncClient::new().post(format!("http://{addr}/")).header("expect", "100-continue").body("late").send().await.unwrap();
+  let r = client.post(format!("http://{addr}/")).header("expect", "100-continue").body("late").send().await.unwrap();
   assert_eq!(r.text().await.unwrap(), "late");
   let waited = started.elapsed();
   assert!(waited >= Duration::from_millis(900) && waited < Duration::from_secs(3), "{waited:?}");
