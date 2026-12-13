@@ -60,6 +60,12 @@ impl Identity {
     Ok(Self { key: Arc::new(CertifiedKey::new(chain, signing)), names })
   }
 
+  /// The same certificate covering `names` instead of those read from it, such as a certificate's common name when it has no subject alternative names. They are lowercased.
+  pub fn with_names<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+    self.names = names.into_iter().map(|n| n.into().to_ascii_lowercase()).collect();
+    self
+  }
+
   /// The DNS names the leaf certificate covers, lowercase. A wildcard name keeps its `*.`.
   pub fn names(&self) -> &[String] {
     &self.names
@@ -252,5 +258,16 @@ mod tests {
     assert!(!covers(&names, "y.x.b.test"));
     assert!(!covers(&names, ".b.test"));
     assert!(!covers(&names, "c.test"));
+  }
+
+  #[test]
+  fn names_given_replace_those_read_from_the_certificate() {
+    let ck = rcgen::generate_simple_self_signed(vec!["san.test".to_string()]).unwrap();
+    let identity = Identity::from_pem(ck.cert.pem().as_bytes(), ck.signing_key.serialize_pem().as_bytes()).unwrap();
+    assert_eq!(identity.names(), ["san.test"]);
+
+    let identity = identity.with_names(["CN.Test", "*.Wild.Test"]);
+    assert_eq!(identity.names(), ["cn.test", "*.wild.test"]);
+    assert!(identity.covers("cn.test") && identity.covers("x.wild.test") && !identity.covers("san.test"));
   }
 }

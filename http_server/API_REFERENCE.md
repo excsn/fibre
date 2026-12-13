@@ -151,7 +151,8 @@ A certificate chain, its private key and the leaf's DNS names. `Clone`.
 
 * `pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Identity, Error>`: leaf first.
 * `pub fn from_der(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Identity, Error>`
-* `pub fn names(&self) -> &[String]`: from the subject alternative names, lowercase.
+* `pub fn with_names<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Identity`: covers `names` instead of the names read from the certificate, lowercased.
+* `pub fn names(&self) -> &[String]`: from the subject alternative names unless `with_names` set them, lowercase.
 * `pub fn covers(&self, host: &str) -> bool`
 
 ### `TlsConfig`
