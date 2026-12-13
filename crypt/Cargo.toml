@@ -1,0 +1,35 @@
+[package]
+name = "fibre_crypt"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+authors = ["Excerion Sun <dev@excsn.com>"]
+
+description = "Hybrid post-quantum cryptography on ring and libcrux. Signing: Ed25519 beside ML-DSA-65, both of which must verify."
+repository = "https://github.com/excsn/fibre"
+readme = "README.md"
+keywords = ["ml-dsa", "post-quantum", "signature", "ed25519", "hybrid"]
+categories = ["cryptography"]
+
+include = [
+  "/src/**/*.rs",
+  "/Cargo.toml",
+  "/LICENSE",
+  "/README.md",
+  "/README.USAGE.md",
+  "/API_REFERENCE.md",
+]
+
+[features]
+default = ["sign"]
+sign = ["dep:libcrux-ml-dsa", "dep:ring", "dep:base64"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa65"], optional = true }
+ring = { version = "0.17", optional = true }
+thiserror = "2"
+zeroize = "1.8.2"
+
+[dev-dependencies]
+ring = "0.17"

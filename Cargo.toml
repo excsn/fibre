@@ -14,6 +14,7 @@ members = [
   "ioc",
   "logging",
   "tls",
+  "crypt",
   "stats",
   "tracing",
 ]
