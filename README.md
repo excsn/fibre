@@ -19,6 +19,8 @@
 *   **[`fibre`](./channels/README.md)**: A library of specialized, high-performance and memory-efficient sync/async channels (`spsc`, `mpsc`, `spmc`, `mpmc`).
 *   **[`fibre_cache`](./cache/README.md)**: A comprehensive, flexible and high-performance concurrent caching library with modern eviction policies.
 *   **[`fibre_http`](./http/README.md)**: An HTTP/1.1, HTTP/2 and HTTP/3 client whose blocking and async handles share one connection pool and switch with `to_sync` and `to_async`.
+*   **[`fibre_http_core`](./http_core/README.md)**: What the HTTP client and server share: engine types, transports, the hybrid wait and the HTTP/2 and HTTP/3 codec pieces.
+*   **[`fibre_http_server`](./http_server/README.md)**: An HTTP/1.1, HTTP/2 and HTTP/3 server with TLS by SNI and the post-quantum key exchange, handing each request and its connection's details to a handler.
 *   **[`fibre_ioc`](./ioc/README.md)**: A flexible, thread-safe and dynamic Inversion of Control (IoC) container with support for optional dependencies and a single-threaded, non-`Send`/`Sync` variant.
 *   **[`fibre_logging`](./logging/README.md)**: A flexible, multimode sync/async logging library that unifies the log and tracing ecosystems, driven by external configuration and featuring powerful debug instrumentation.
 *   **[`fibre_stats`](./stats/README.md)**: Metrics for applications and libraries: counters, gauges, timers and states defined once with `metric!`, registered automatically, aggregated per second in process and handed to a sink in batches.
@@ -36,6 +38,8 @@ Detailed documentation and usage guides can be found within each crate's directo
 *   **`fibre` (Channels)**: [Usage Guide](./channels/README.USAGE.md) | [API Reference (docs.rs)](https://docs.rs/fibre)
 *   **`fibre_cache` (Cache)**: [Usage Guide](./cache/README.USAGE.md) | [API Reference (docs.rs)](https://docs.rs/fibre_cache)
 *   **`fibre_http` (HTTP client)**: [Usage Guide](./http/README.USAGE.md) | [API Reference](./http/API_REFERENCE.md)
+*   **`fibre_http_core` (HTTP shared parts)**: [Usage Guide](./http_core/README.USAGE.md) | [API Reference](./http_core/API_REFERENCE.md)
+*   **`fibre_http_server` (HTTP server)**: [Usage Guide](./http_server/README.USAGE.md) | [API Reference](./http_server/API_REFERENCE.md)
 *   **`fibre_ioc` (IoC Container)**: [Usage Guide](./ioc/README.USAGE.md) | [API Reference (docs.rs)](https://docs.rs/fibre_ioc)
 *   **`fibre_logging` (Logging)**: [Usage Guide](./logging/README.USAGE.md) | [API Reference (docs.rs)](https://docs.rs/fibre_logging)
 *   **`fibre_stats` (Metrics)**: [Usage Guide](./stats/README.USAGE.md) | [API Reference](./stats/API_REFERENCE.md) | [docs.rs](https://docs.rs/fibre_stats)
