@@ -7,6 +7,8 @@ A `tracing` layer that collects the spans of one unit of work into a trace a cal
 * [1. Installing the Layer](#1-installing-the-layer)
   * [`layer`](#layer)
   * [`with_ring`](#with_ring)
+  * [`with_policy`](#with_policy)
+  * [`KeepPolicy`](#keeppolicy)
   * [`TraceLayer`](#tracelayer)
 * [2. Reading](#2-reading)
   * [`Traces`](#traces)
@@ -23,11 +25,27 @@ Neither constructor sets a global subscriber. The caller composes the layer and 
 
 ### `layer`
 
-* `pub fn layer() -> (TraceLayer, Traces)`: the layer and the handle to read it through, with a ring of [`DEFAULT_RING`](#4-field-names).
+* `pub fn layer() -> (TraceLayer, Traces)`: the layer and the handle to read it through, with a ring of [`DEFAULT_RING`](#4-field-names) and `KeepPolicy::default()`.
 
 ### `with_ring`
 
 * `pub fn with_ring(ring: usize) -> (TraceLayer, Traces)`: `layer` with the ring sized. `0` keeps no finished trace and still calls listeners.
+
+### `with_policy`
+
+* `pub fn with_policy(ring: usize, policy: KeepPolicy) -> (TraceLayer, Traces)`: `with_ring` with a policy judging each trace as its root closes. A dropped trace reaches no listener and does not enter the ring.
+
+### `KeepPolicy`
+
+`pub struct KeepPolicy`. `Debug + Clone + PartialEq + Default`.
+
+* `pub outcomes: Vec<String>`: a trace whose root's `fibre.outcome` equals one of these is kept. An outcome on any other span does not count.
+* `pub slower_than: Option<Duration>`: a trace whose root was open longer than this is kept.
+* `pub rest: f64`: the fraction of every other trace kept. `1.0` or more keeps all. `0.0` or less keeps none. `NaN` keeps none.
+* `pub fn keeps(&self, trace: &Trace) -> bool`: the judgement the layer applies.
+* `Default`: `outcomes` empty, `slower_than` `None`, `rest` `1.0`. Keeps every trace.
+
+`rest` is decided from `Trace::trace_id` alone: the id is hashed with FNV-1a 64 and the SplitMix64 finaliser, the top 53 bits are read as a fraction in `[0, 1)` and the trace is kept when that fraction is below `rest`. The same id gets the same answer in every process. A trace kept at one `rest` is kept at any larger one.
 
 ### `TraceLayer`
 
@@ -36,7 +54,7 @@ Neither constructor sets a global subscriber. The caller composes the layer and 
 * `max_level_hint` returns `LevelFilter::TRACE`, so a log sink's level does not clamp what the collector sees.
 * A span carrying `fibre.root = true` opens a trace. A span whose nearest enclosing span belongs to a trace joins it. A span in neither is not collected.
 * Fields recorded after a span opens are merged into it, so `record` on an `Empty` field lands.
-* Closing a span sets its duration. Closing a root finishes the trace, calls every listener in registration order, then pushes it to the ring, dropping the oldest when full.
+* Closing a span sets its duration. Closing a root finishes the trace and judges it by the `KeepPolicy`. A kept trace goes to every listener in registration order, then to the ring, dropping the oldest when full. A dropped trace is counted in `Traces::dropped`.
 
 ## 2. Reading
 
@@ -50,7 +68,8 @@ Neither constructor sets a global subscriber. The caller composes the layer and 
 * `pub fn recent(&self, n: usize) -> Vec<Trace>`: the last finished traces, newest last, at most `n` and at most what the ring holds.
 * `pub fn len(&self) -> usize` and `pub fn is_empty(&self) -> bool`: how many finished traces the ring holds.
 * `pub fn clear(&self)`: drops every finished trace. Does not affect traces in flight.
-* `pub fn on_finish(&self, f: impl Fn(&Trace) + Send + Sync + 'static)`: called with each trace as its root closes, before the ring. Listeners run in registration order, on the thread that closed the root, so a slow one delays that close. A listener that calls `on_finish` deadlocks.
+* `pub fn dropped(&self) -> u64`: how many finished traces the `KeepPolicy` has dropped since the layer was made. `clear` does not reset it.
+* `pub fn on_finish(&self, f: impl Fn(&Trace) + Send + Sync + 'static)`: called with each kept trace as its root closes, before the ring. Listeners run in registration order, on the thread that closed the root, so a slow one delays that close. A listener that calls `on_finish` deadlocks.
 
 ## 3. What a Trace Holds
 
@@ -104,6 +123,7 @@ The crate defines no error type and no call returns `Result`.
 * A span outside any root is not collected and nothing is reported.
 * A field of a type the visitor does not name is kept as `Value::Str` of its `Debug`.
 * A full ring drops its oldest trace.
+* A trace the `KeepPolicy` drops is counted in `Traces::dropped` and is otherwise gone.
 * A listener that panics unwinds through the span close of whoever finished the trace.
 
 Installing the layer can fail in the caller, through `tracing::subscriber::set_global_default`, when a subscriber is already set. Nothing is collected in that case.

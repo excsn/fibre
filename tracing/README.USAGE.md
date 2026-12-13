@@ -13,6 +13,7 @@ How to collect the spans of one unit of work, read them back while it is running
 * [Recording an Outcome](#recording-an-outcome)
 * [Composing Beside a Log Sink](#composing-beside-a-log-sink)
 * [Exporting and Tail Sampling](#exporting-and-tail-sampling)
+* [Keeping Only the Interesting Traces](#keeping-only-the-interesting-traces)
 * [Printing a Waterfall](#printing-a-waterfall)
 * [Why a Collector Rather Than a Subscriber](#why-a-collector-rather-than-a-subscriber)
 * [Error Handling](#error-handling)
@@ -30,6 +31,7 @@ How to collect the spans of one unit of work, read them back while it is running
 * **Layer**: what this crate is. It never sets a global subscriber, so the caller composes it.
 * **Depth**: how far a span nests, so a waterfall prints without walking parents.
 * **Tail sampling**: deciding what to export after seeing the whole trace, which nothing sampling at span start can do.
+* **Keep policy**: the tail sampling the layer itself applies, so a dropped trace reaches no listener and no ring.
 
 ## Quick Start
 
@@ -153,7 +155,46 @@ traces.on_finish(move |trace| {
 });
 ```
 
-Pick the sibling when you export everything. Pick the listener when you want to keep only the interesting traces, which nothing sampling at span start can decide.
+Pick the sibling when you export everything. Pick the listener when one exporter wants its own rule. When every listener and the ring should see the same set, give the layer a keep policy instead.
+
+## Keeping Only the Interesting Traces
+
+A `KeepPolicy` is judged once, as each root closes. A trace whose root finished with a listed outcome is kept. So is one whose root was open longer than `slower_than`. Of every other trace, the fraction `rest` is kept.
+
+```rust
+use std::time::Duration;
+use fibre_tracing::KeepPolicy;
+
+let policy = KeepPolicy {
+  outcomes: vec!["error".to_owned()],
+  slower_than: Some(Duration::from_millis(500)),
+  rest: 0.01,
+};
+let (layer, traces) = fibre_tracing::with_policy(0, policy);
+traces.on_finish(move |trace| exporter.send(trace));
+```
+
+Only the root's `fibre.outcome` counts. Record it on the root before the root closes:
+
+```rust
+let root = tracing::info_span!("connection", fibre.root = true, fibre.outcome = tracing::field::Empty, reason = tracing::field::Empty);
+let result = serve().instrument(root.clone()).await;
+if let Err(failed) = &result {
+  root.record("fibre.outcome", "error");
+  root.record("reason", failed.stat());
+}
+drop(root);
+```
+
+The `rest` fraction is decided from the trace id. Two processes judging the same trace with the same `rest` agree, so a trace that crosses them is kept whole or dropped whole. `KeepPolicy::keeps` is the same judgement, for a caller holding a trace from elsewhere.
+
+A dropped trace is counted. Report the count beside what was shipped:
+
+```rust
+let not_shipped = traces.dropped();
+```
+
+`layer()` and `with_ring` use `KeepPolicy::default()`, which keeps every trace.
 
 ## Printing a Waterfall
 

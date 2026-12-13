@@ -27,7 +27,9 @@ The crate has no features.
 | Show what this request did before it failed | `Traces::current` |
 | Read a trace from a span id you hold | `Traces::of_span` |
 | A "last fifty" view or a test assertion | `Traces::recent` |
-| Export only the slow or failed traces | `Traces::on_finish` |
+| Keep only the slow or failed traces | `with_policy` and `KeepPolicy` |
+| Hand finished traces to an exporter | `Traces::on_finish` |
+| Count what was not kept | `Traces::dropped` |
 | Group spans by result | the `fibre.outcome` field and `Span::outcome` |
 | Print a nested timing view | `Span::depth` and `Span::at` |
 | Run beside a log sink or OpenTelemetry | compose the layer on one registry |
