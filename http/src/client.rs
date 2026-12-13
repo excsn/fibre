@@ -1055,10 +1055,11 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
   }
   let head = req.head(lease.conn.proto);
   let result = lease.conn.open_async(head).await;
-  let (lease, id) = match opened(req, lease, result) {
+  let (mut lease, id) = match opened(req, lease, result) {
     Ok(pair) => pair,
     Err(a) => return a,
   };
+  let mut unanswered = Unanswered { conn: lease.conn.clone(), id, armed: true };
   if req.protocol.is_some() {
     tokio::spawn(stream_request_body(lease.conn.clone(), id, req.body.clone()));
   } else if req.sends_body {
@@ -1069,7 +1070,6 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
       return if retry { Attempt::Retry } else { Attempt::Fail(e) };
     }
   }
-  let mut lease = lease;
   let mut queued = std::collections::VecDeque::new();
   loop {
     let event = match queued.pop_front() {
@@ -1086,6 +1086,7 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
       let Ok(Event::Head(mut head)) = event else { unreachable!() };
       req.note_alt_svc(&head.headers);
       let decoder = req.decoder(&mut head.headers);
+      unanswered.armed = false;
       let state = BodyState::new(lease, id, req.deadline, req.method == Method::HEAD, decoder, req.inner.max_response_size, queued);
       return Attempt::Done(Response::new(head.status, head.version, head.headers, state));
     }
@@ -1093,6 +1094,21 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
       Ok((l, None)) => lease = l,
       Ok((_, Some(a))) => return a,
       Err(a) => return a,
+    }
+  }
+}
+
+/// Resets an exchange whose caller went away before its response head, as when the request's future is dropped. From the head on, the body resets it.
+struct Unanswered {
+  conn: Arc<crate::conn::Conn>,
+  id: crate::engine::ExchangeId,
+  armed: bool,
+}
+
+impl Drop for Unanswered {
+  fn drop(&mut self) {
+    if self.armed {
+      self.conn.reset(self.id);
     }
   }
 }

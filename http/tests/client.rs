@@ -1144,6 +1144,40 @@ async fn a_dropped_http1_request_gives_its_connection_back_to_the_host_limit() {
   }
 }
 
+/// Drops a request to `path` on a one-stream HTTP/2 connection once it is under way, then asks again on the same connection.
+async fn a_dropped_http2_request_frees_its_stream(path: &'static str, body: Option<Vec<u8>>) {
+  let s = h2c::server_with(Some(1));
+  let pool = Pool::builder().max_per_host(1).build();
+  let client = AsyncClient::builder().pool(&pool).http2_prior_knowledge().build_async().unwrap();
+  assert_eq!(client.get(url(s.addr, "/")).send().await.unwrap().text().await.unwrap(), "hello");
+  for round in 0..3 {
+    let c = client.clone();
+    let u = url(s.addr, path);
+    let body = body.clone();
+    let dropped = tokio::spawn(async move {
+      match body {
+        Some(b) => c.post(u).body(b).send().await.map(|r| r.status()),
+        None => c.get(u).send().await.map(|r| r.status()),
+      }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    dropped.abort();
+    let r = client.get(url(s.addr, "/")).timeout(Duration::from_secs(3)).send().await.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+    assert_eq!(r.text().await.unwrap(), "hello");
+  }
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_dropped_before_its_response_frees_its_http2_stream() {
+  a_dropped_http2_request_frees_its_stream("/hold", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_dropped_while_sending_its_body_frees_its_http2_stream() {
+  a_dropped_http2_request_frees_its_stream("/hold", Some(vec![7u8; 4 * 1024 * 1024])).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_wait_for_room_on_a_one_stream_http2_connection() {
   let s = h2c::server_with(Some(1));
