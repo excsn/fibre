@@ -69,6 +69,7 @@ struct Conn {
   /// When the last exchange of a connection going away ended.
   drained_at: Option<Instant>,
   closing: bool,
+  presented: Option<crate::tls::Presented>,
 }
 
 /// Where an exchange's connection comes from.
@@ -88,6 +89,7 @@ pub struct Endpoint {
   transmits: VecDeque<(SocketAddr, Bytes)>,
   shutting_down: bool,
   closed: bool,
+  per_connection: Option<crate::tls::QuicTls>,
 }
 
 impl Endpoint {
@@ -103,7 +105,21 @@ impl Endpoint {
       transmits: VecDeque::new(),
       shutting_down: false,
       closed: false,
+      per_connection: None,
     }
+  }
+
+  /// An endpoint that gives each connection its own copy of `tls`, so the identity its handshake presented is known.
+  pub(crate) fn per_connection(tls: crate::tls::QuicTls) -> Self {
+    let mut endpoint = Self::new(tls.quic.clone());
+    endpoint.per_connection = Some(tls);
+    endpoint
+  }
+
+  /// The certificate names the connection of an exchange presented. Empty for an endpoint built with [`Endpoint::new`].
+  pub(crate) fn cert_names(&self, id: ExchangeId) -> Arc<[String]> {
+    let presented = self.exchanges.get(&id).and_then(|ex| self.conns.get(&ex.conn)).and_then(|c| c.presented.as_ref());
+    presented.map(|p| p.names()).unwrap_or_else(|| Arc::from(Vec::new()))
   }
 
   /// Hands the endpoint one datagram from `from`.
@@ -125,9 +141,18 @@ impl Endpoint {
           self.transmits.push_back((t.destination, Bytes::copy_from_slice(&self.buf[..t.size])));
           return;
         }
-        match self.endpoint.accept(incoming, now, &mut self.buf, None) {
+        let (config, presented) = match self.per_connection.as_ref().map(|t| t.for_connection()).transpose() {
+          Ok(Some((config, presented))) => (Some(config), Some(presented)),
+          Ok(None) => (None, None),
+          Err(_) => {
+            let t = self.endpoint.refuse(incoming, &mut self.buf);
+            self.transmits.push_back((t.destination, Bytes::copy_from_slice(&self.buf[..t.size])));
+            return;
+          }
+        };
+        match self.endpoint.accept(incoming, now, &mut self.buf, config) {
           Ok((handle, conn)) => {
-            self.conns.insert(handle, Conn { conn, control: None, uni: HashMap::new(), streams: HashMap::new(), unacked: Default::default(), next_stream: 0, going_away: false, drained_at: None, closing: false });
+            self.conns.insert(handle, Conn { conn, control: None, uni: HashMap::new(), streams: HashMap::new(), unacked: Default::default(), next_stream: 0, going_away: false, drained_at: None, closing: false, presented });
             self.process(handle, now, out);
           }
           Err(e) => {

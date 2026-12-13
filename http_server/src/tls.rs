@@ -1,7 +1,7 @@
 //! Certificates and the TLS configuration a server builds from them, on fibre_tls's post-quantum provider.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -63,17 +63,34 @@ pub(crate) fn covers(names: &[String], host: &str) -> bool {
   })
 }
 
+/// Picks the certificate a connection presents from the name the client sends (SNI). It runs once per TLS handshake, so the answer may change while the server runs. `None` fails that handshake.
+pub trait CertResolver: Send + Sync + 'static {
+  fn resolve(&self, server_name: Option<&str>) -> Option<Identity>;
+}
+
 /// The certificates a server presents, chosen by the name the client sends (SNI).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TlsConfig {
+  resolver: Option<Arc<dyn CertResolver>>,
   identities: Vec<Identity>,
   post_quantum: bool,
+}
+
+impl fmt::Debug for TlsConfig {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TlsConfig").field("resolver", &self.resolver.is_some()).field("identities", &self.identities).field("post_quantum", &self.post_quantum).finish()
+  }
 }
 
 impl TlsConfig {
   /// A configuration presenting `identity`.
   pub fn new(identity: Identity) -> Self {
-    Self { identities: vec![identity], post_quantum: true }
+    Self { resolver: None, identities: vec![identity], post_quantum: true }
+  }
+
+  /// A configuration asking `resolver` for each connection's certificate. Identities added with [`TlsConfig::add`] answer when it returns `None`.
+  pub fn from_resolver(resolver: Arc<dyn CertResolver>) -> Self {
+    Self { resolver: Some(resolver), identities: Vec::new(), post_quantum: true }
   }
 
   /// Adds another certificate. A client's SNI picks the first identity covering it. A client with no SNI gets the first identity. So does one no identity covers.
@@ -88,50 +105,105 @@ impl TlsConfig {
     self
   }
 
+  /// The identities added with [`TlsConfig::new`] and [`TlsConfig::add`].
   pub fn identities(&self) -> &[Identity] {
     &self.identities
   }
 
-  /// The identity presented to a client that sent `server_name`.
-  pub fn select(&self, server_name: Option<&str>) -> &Identity {
-    server_name.and_then(|n| self.identities.iter().find(|i| i.covers(n))).unwrap_or(&self.identities[0])
+  /// The identity presented to a client that sent `server_name`: the resolver's answer, else the first identity covering the name, else the first identity. `None` when there is none.
+  pub fn select(&self, server_name: Option<&str>) -> Option<Identity> {
+    if let Some(identity) = self.resolver.as_ref().and_then(|r| r.resolve(server_name)) {
+      return Some(identity);
+    }
+    server_name.and_then(|n| self.identities.iter().find(|i| i.covers(n))).or(self.identities.first()).cloned()
   }
 
   fn provider(&self) -> Arc<CryptoProvider> {
     if self.post_quantum { fibre_tls::crypto_provider() } else { fibre_tls::classical_crypto_provider() }
   }
 
-  /// A rustls server configuration offering `alpn`, TLS 1.2 and 1.3.
+  /// A rustls server configuration offering `alpn`, TLS 1.2 and 1.3. Each connection takes a copy from [`Presented::config`].
   pub(crate) fn rustls(&self, alpn: Vec<Vec<u8>>) -> Result<Arc<rustls::ServerConfig>, Error> {
     let mut config = rustls::ServerConfig::builder_with_provider(self.provider())
       .with_safe_default_protocol_versions()
       .map_err(|e| Error::Tls(e.to_string()))?
       .with_no_client_auth()
-      .with_cert_resolver(Arc::new(Resolver(self.clone())));
+      .with_cert_resolver(Arc::new(Presenting { tls: self.clone(), presented: Presented::default() }));
     config.alpn_protocols = alpn;
     Ok(Arc::new(config))
   }
 
-  /// A QUIC server configuration offering `h3` over TLS 1.3.
+  /// The QUIC server configuration offering `h3` over TLS 1.3 that every connection copies.
   #[cfg(feature = "http3")]
-  pub(crate) fn quic(&self) -> Result<quinn_proto::ServerConfig, Error> {
-    let mut config = rustls::ServerConfig::builder_with_provider(self.provider())
+  pub(crate) fn quic(&self) -> Result<QuicTls, Error> {
+    let mut rustls = rustls::ServerConfig::builder_with_provider(self.provider())
       .with_protocol_versions(&[&rustls::version::TLS13])
       .map_err(|e| Error::Tls(e.to_string()))?
       .with_no_client_auth()
-      .with_cert_resolver(Arc::new(Resolver(self.clone())));
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(config).map_err(|e| Error::Tls(e.to_string()))?;
-    Ok(quinn_proto::ServerConfig::with_crypto(Arc::new(crypto)))
+      .with_cert_resolver(Arc::new(Presenting { tls: self.clone(), presented: Presented::default() }));
+    rustls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(rustls.clone()).map_err(|e| Error::Tls(e.to_string()))?;
+    let quic = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
+    Ok(QuicTls { tls: self.clone(), rustls, quic })
   }
 }
 
-#[derive(Debug)]
-struct Resolver(TlsConfig);
+/// What an HTTP/3 endpoint copies for each connection it accepts.
+#[cfg(feature = "http3")]
+pub(crate) struct QuicTls {
+  tls: TlsConfig,
+  rustls: rustls::ServerConfig,
+  pub(crate) quic: quinn_proto::ServerConfig,
+}
 
-impl ResolvesServerCert for Resolver {
+#[cfg(feature = "http3")]
+impl QuicTls {
+  /// A copy whose TLS resolver records into a new `Presented`. Transport settings and the token key stay shared.
+  pub(crate) fn for_connection(&self) -> Result<(Arc<quinn_proto::ServerConfig>, Presented), Error> {
+    let (config, presented) = Presented::config(&self.tls, &self.rustls);
+    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(config).map_err(|e| Error::Tls(e.to_string()))?;
+    let mut quic = self.quic.clone();
+    quic.crypto = Arc::new(crypto);
+    Ok((Arc::new(quic), presented))
+  }
+}
+
+/// The identity one connection presented, set during its handshake. A handshake that reads a second ClientHello after a HelloRetryRequest resolves again. The later answer is the one presented.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Presented(Arc<Mutex<Option<Identity>>>);
+
+impl Presented {
+  /// The certificate names of the identity presented. Empty before the handshake picked one.
+  pub(crate) fn names(&self) -> Arc<[String]> {
+    self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.names.clone()).unwrap_or_else(|| Arc::from(Vec::new()))
+  }
+
+  /// A copy of `base` whose resolver records into a new `Presented`.
+  pub(crate) fn config(tls: &TlsConfig, base: &rustls::ServerConfig) -> (Arc<rustls::ServerConfig>, Presented) {
+    let presented = Presented::default();
+    let mut config = base.clone();
+    config.cert_resolver = Arc::new(Presenting { tls: tls.clone(), presented: presented.clone() });
+    (Arc::new(config), presented)
+  }
+}
+
+struct Presenting {
+  tls: TlsConfig,
+  presented: Presented,
+}
+
+impl fmt::Debug for Presenting {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Presenting").finish_non_exhaustive()
+  }
+}
+
+impl ResolvesServerCert for Presenting {
   fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-    Some(self.0.select(hello.server_name()).key.clone())
+    let identity = self.tls.select(hello.server_name())?;
+    let key = identity.key.clone();
+    *self.presented.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
+    Some(key)
   }
 }
 

@@ -15,7 +15,9 @@ How to serve HTTP/1.1, HTTP/2 and HTTP/3 with fibre_http_server, from a first ha
   * [Streamed bodies](#streamed-bodies)
 * [Routing by Host and Answering 421](#routing-by-host-and-answering-421)
 * [Configuring TLS](#configuring-tls)
+  * [Certificates that change while serving](#certificates-that-change-while-serving)
 * [Tuning Connections](#tuning-connections)
+* [Serving a Connection You Accepted](#serving-a-connection-you-accepted)
 * [Shutting Down Gracefully](#shutting-down-gracefully)
 * [Driving an Engine Yourself](#driving-an-engine-yourself)
 * [Error Handling](#error-handling)
@@ -30,6 +32,7 @@ How to serve HTTP/1.1, HTTP/2 and HTTP/3 with fibre_http_server, from a first ha
 * **BodySender**: the half of a streamed response body the handler writes to.
 * **Identity**: a certificate chain and key, with the DNS names the certificate covers.
 * **TlsConfig**: the identities a server presents, picked by the client's SNI.
+* **CertResolver**: your own pick of the identity for each handshake, for certificates that change while serving.
 * **ALPN**: how TLS agrees HTTP/2 or HTTP/1.1 with the client.
 * **Engine**: a protocol state machine with no I/O. The server runs one per TCP connection and one HTTP/3 endpoint per UDP socket.
 * **Driver**: the task that moves bytes between a socket and its engine and hands requests to the handler.
@@ -208,6 +211,29 @@ X25519MLKEM768 is preferred by default. Turn it off to prefer X25519:
 let tls = TlsConfig::new(identity).post_quantum(false);
 ```
 
+### Certificates that change while serving
+
+A `CertResolver` is asked for the certificate at every handshake, so certificates can be replaced without rebuilding the server. Returning `None` fails that handshake:
+
+```rust
+use std::sync::{Arc, RwLock};
+use fibre_http_server::{CertResolver, Identity, TlsConfig};
+
+struct Current(RwLock<Option<Identity>>);
+
+impl CertResolver for Current {
+  fn resolve(&self, server_name: Option<&str>) -> Option<Identity> {
+    self.0.read().unwrap().clone().filter(|i| server_name.is_none_or(|n| i.covers(n)))
+  }
+}
+
+let current = Arc::new(Current(RwLock::new(Some(identity))));
+let tls = TlsConfig::from_resolver(current.clone());
+*current.0.write().unwrap() = Some(renewed);
+```
+
+`ConnInfo::cert_names` holds the names of the certificate the handshake presented, so a later change does not alter what a connection already open reports.
+
 ## Tuning Connections
 
 ```rust
@@ -227,6 +253,25 @@ let server = Server::builder()
 let listener = std::net::TcpListener::bind("[::]:8443")?;
 server.serve_tcp(listener)?;
 ```
+
+## Serving a Connection You Accepted
+
+A proxy often reads from a connection before HTTP starts: a PROXY protocol header or a peek at the ClientHello to decide whether to terminate TLS at all. Accept it yourself and hand it over with `serve_connection`, passing the addresses the handlers should see. It returns when the connection closes:
+
+```rust
+let listener = tokio::net::TcpListener::bind("0.0.0.0:443").await?;
+loop {
+  let (sock, peer) = listener.accept().await?;
+  let local = sock.local_addr()?;
+  let server = server.clone();
+  tokio::spawn(async move {
+    let (client, destination) = read_proxy_header(&sock, peer, local).await;
+    server.serve_connection(sock, client, destination).await;
+  });
+}
+```
+
+`shutdown` and `closed` cover these connections too. After `shutdown`, `serve_connection` drops the connection at once.
 
 ## Shutting Down Gracefully
 

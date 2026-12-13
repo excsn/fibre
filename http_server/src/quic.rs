@@ -20,7 +20,7 @@ const DATAGRAM_MAX: usize = 64 * 1024;
 const DATAGRAMS_PER_TURN: usize = 64;
 
 /// Runs an HTTP/3 endpoint on one UDP socket until it has shut down.
-pub(crate) async fn run_quic<H: Handler>(mut endpoint: crate::h3::Endpoint, sock: std::net::UdpSocket, cert: crate::tls::TlsConfig, handler: Arc<H>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn run_quic<H: Handler>(mut endpoint: crate::h3::Endpoint, sock: std::net::UdpSocket, handler: Arc<H>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
   let fd = sock.as_raw_fd();
   let local = sock.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
   let reg = Registration::default();
@@ -33,7 +33,7 @@ pub(crate) async fn run_quic<H: Handler>(mut endpoint: crate::h3::Endpoint, sock
   let mut info_of = |ep: &crate::h3::Endpoint, id: ExchangeId| {
     let origin = ep.origin(id);
     let server_name = origin.as_ref().and_then(|o| o.server_name.clone());
-    let cert_names = cert.select(server_name.as_deref()).names().into();
+    let cert_names = ep.cert_names(id);
     Arc::new(ConnInfo {
       peer: origin.map(|o| o.remote).unwrap_or(local),
       local,

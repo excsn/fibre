@@ -16,7 +16,7 @@ use crate::Error;
 use crate::driver::{StreamConfig, run_stream};
 use crate::engine::ServerEngine;
 use crate::request::{ConnInfo, Handler};
-use crate::tls::TlsConfig;
+use crate::tls::{Presented, TlsConfig};
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -166,7 +166,7 @@ impl<H: Handler> Server<H> {
             let conn = Task::new(&inner);
             tokio::spawn(async move {
               let inner = conn.0.clone();
-              accept_tcp(inner, sock, peer).await;
+              accept_tcp(inner, sock, peer, None).await;
               drop(conn);
             });
           }
@@ -184,18 +184,28 @@ impl<H: Handler> Server<H> {
     self.serve_tcp(TcpListener::bind(addr)?)
   }
 
+  /// Serves one TCP connection accepted elsewhere until it closes, TLS handshake included when the builder has `tls`. Handlers see `peer` and `local` as the connection's addresses, so a caller that read a PROXY header passes the addresses it announced. `shutdown` and `closed` cover the connection as they cover accepted ones.
+  pub async fn serve_connection(&self, sock: tokio::net::TcpStream, peer: SocketAddr, local: SocketAddr) {
+    if *self.inner.stop.borrow() {
+      return;
+    }
+    let task = Task::new(&self.inner);
+    accept_tcp(task.0.clone(), sock, peer, Some(local)).await;
+    drop(task);
+  }
+
   /// Serves HTTP/3 on `socket` in a task on the current tokio runtime. Needs `tls`. Returns the address it listens on.
   #[cfg(feature = "http3")]
   pub fn serve_udp(&self, socket: UdpSocket) -> Result<SocketAddr, Error> {
     let tls = self.inner.tls.clone().ok_or_else(|| Error::Tls("HTTP/3 needs a TLS configuration".into()))?;
     socket.set_nonblocking(true)?;
     let addr = socket.local_addr()?;
-    let endpoint = crate::h3::Endpoint::new(tls.quic()?);
+    let endpoint = crate::h3::Endpoint::per_connection(tls.quic()?);
     let task = Task::new(&self.inner);
     let stop = self.inner.stop.subscribe();
     let handler = self.inner.handler.clone();
     tokio::spawn(async move {
-      crate::quic::run_quic(endpoint, socket, tls, handler, stop).await;
+      crate::quic::run_quic(endpoint, socket, handler, stop).await;
       drop(task);
     });
     Ok(addr)
@@ -229,17 +239,18 @@ impl<H: Handler> Server<H> {
   }
 }
 
-async fn accept_tcp<H: Handler>(inner: Arc<Inner<H>>, sock: tokio::net::TcpStream, peer: SocketAddr) {
+async fn accept_tcp<H: Handler>(inner: Arc<Inner<H>>, sock: tokio::net::TcpStream, peer: SocketAddr, local: Option<SocketAddr>) {
   let Ok(sock) = sock.into_std() else { return };
   let _ = sock.set_nodelay(true);
   if sock.set_nonblocking(true).is_err() {
     return;
   }
-  let local = sock.local_addr().unwrap_or(peer);
+  let local = local.unwrap_or_else(|| sock.local_addr().unwrap_or(peer));
   let reg = Registration::default();
   let (io, alpn, server_name, cert_names) = match (&inner.tcp_tls, &inner.tls) {
-    (Some(config), Some(tls)) => {
-      let Ok(conn) = rustls::ServerConnection::new(config.clone()) else { return };
+    (Some(base), Some(tls)) => {
+      let (config, presented) = Presented::config(tls, base);
+      let Ok(conn) = rustls::ServerConnection::new(config) else { return };
       let mut io = Io::Tls(Box::new((sock, conn.into())));
       let deadline = Instant::now() + inner.handshake_timeout;
       loop {
@@ -253,9 +264,8 @@ async fn accept_tcp<H: Handler>(inner: Arc<Inner<H>>, sock: tokio::net::TcpStrea
         }
       }
       let server_name = io.server_name().map(str::to_owned);
-      let names = tls.select(server_name.as_deref()).names().into();
       let alpn = io.alpn();
-      (io, alpn, server_name, names)
+      (io, alpn, server_name, presented.names())
     }
     _ => (Io::Plain(sock), None, None, Arc::from(Vec::new())),
   };

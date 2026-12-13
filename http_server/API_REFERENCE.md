@@ -20,6 +20,7 @@ An HTTP/1.1, HTTP/2 and HTTP/3 server on sans-I/O engines, with post-quantum TLS
 * [5. TLS](#5-tls)
   * [`Identity`](#identity)
   * [`TlsConfig`](#tlsconfig)
+  * [`CertResolver`](#certresolver)
 * [6. Engines](#6-engines)
   * [`ServerEngine`](#serverengine)
   * [Engine types](#engine-types)
@@ -47,6 +48,7 @@ A server answering every request with one handler. `Clone` shares it. Serving sp
 * `pub fn builder() -> ServerBuilder`: on `Server<()>`.
 * `pub fn serve_tcp(&self, listener: TcpListener) -> Result<SocketAddr, Error>`: accepts on `listener` until `shutdown`. TLS with ALPN when the builder has `tls`, plain HTTP/1.1 otherwise.
 * `pub fn bind_tcp(&self, addr: impl ToSocketAddrs) -> Result<SocketAddr, Error>`
+* `pub async fn serve_connection(&self, sock: tokio::net::TcpStream, peer: SocketAddr, local: SocketAddr)`: serves one connection accepted elsewhere until it closes, with the TLS handshake when the builder has `tls`. Handlers see `peer` and `local` as its addresses. Counted by `closed` and `running`. After `shutdown` the connection is dropped at once.
 * `pub fn serve_udp(&self, socket: UdpSocket) -> Result<SocketAddr, Error>`: under `http3`. HTTP/3 on `socket`. `Error::Tls` without `tls`.
 * `pub fn bind_udp(&self, addr: impl ToSocketAddrs) -> Result<SocketAddr, Error>`: under `http3`.
 * `pub fn shutdown(&self)`: stops every accept loop. Each connection takes no new request and closes once its requests in flight finish: HTTP/1.1 after the current response, which carries `Connection: close`; HTTP/2 and HTTP/3 after a GOAWAY.
@@ -155,10 +157,19 @@ A certificate chain, its private key and the leaf's DNS names. `Clone`.
 `Clone`.
 
 * `pub fn new(identity: Identity) -> TlsConfig`
+* `pub fn from_resolver(resolver: Arc<dyn CertResolver>) -> TlsConfig`: asks `resolver` at every handshake. Identities added with `add` answer when it returns `None`.
 * `pub fn add(self, identity: Identity) -> TlsConfig`
 * `pub fn post_quantum(self, on: bool) -> TlsConfig`: default on, which prefers X25519MLKEM768. Off prefers X25519.
-* `pub fn identities(&self) -> &[Identity]`
-* `pub fn select(&self, server_name: Option<&str>) -> &Identity`: the first identity covering `server_name`, otherwise the first identity.
+* `pub fn identities(&self) -> &[Identity]`: those given to `new` and `add`.
+* `pub fn select(&self, server_name: Option<&str>) -> Option<Identity>`: the resolver's answer, else the first identity covering `server_name`, else the first identity. `None` fails the handshake.
+
+`ConnInfo::cert_names` and `ConnInfo::covers` use the identity the connection's handshake presented.
+
+### `CertResolver`
+
+`Send + Sync + 'static`.
+
+* `fn resolve(&self, server_name: Option<&str>) -> Option<Identity>`: the identity a handshake presents for the client's SNI. Called once per handshake and again for the second ClientHello after a HelloRetryRequest.
 
 ## 6. Engines
 
