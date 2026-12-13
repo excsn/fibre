@@ -478,7 +478,9 @@ impl Conn {
       let buf = st.wire.take();
       drop(st);
       let written = self.write_some(&buf);
+      let mut unsettled = Unsettled { conn: self, write: Some((buf, written)) };
       st = self.st.lock_async().await;
+      let (buf, written) = unsettled.take();
       if !self.settle(&mut st, buf, written) {
         return !st.wire.is_empty() && !st.closed;
       }
@@ -874,6 +876,29 @@ impl Drop for Lead<'_> {
   }
 }
 
+/// A finished socket write not yet settled under the lock. A drop before the relock settles it with the blocking lock and writes what others sealed meanwhile, since `writing` stopped them writing it.
+struct Unsettled<'a> {
+  conn: &'a Conn,
+  write: Option<(Wire, std::io::Result<usize>)>,
+}
+
+impl Unsettled<'_> {
+  fn take(&mut self) -> (Wire, std::io::Result<usize>) {
+    self.write.take().expect("settled once")
+  }
+}
+
+impl Drop for Unsettled<'_> {
+  fn drop(&mut self) {
+    if let Some((buf, written)) = self.write.take() {
+      let mut st = self.conn.st.lock();
+      if self.conn.settle(&mut st, buf, written) {
+        self.conn.release(st);
+      }
+    }
+  }
+}
+
 /// Shuttle models of the leader handover: many callers on one shared connection, over an in-memory pipe, with a mock engine and a model server. A lost wake shows as a shuttle deadlock report with its schedule. Run with `http/verify/shuttle.sh`.
 #[cfg(all(test, shuttle))]
 mod model {
@@ -1123,5 +1148,37 @@ mod model {
   #[test]
   fn a_dropped_async_leader_hands_the_lead_on_pct() {
     shuttle::check_pct(dropped_async_leader, ITERATIONS, 3);
+  }
+
+  /// An async caller's future is dropped wherever its first poll leaves it, possibly mid-write, while a blocking caller works the connection. A request made afterwards must still reach the server.
+  fn dropped_async_writer() {
+    let (conn, pipe) = connection();
+    let srv = server(pipe.clone(), usize::MAX);
+    let blocking = {
+      let conn = conn.clone();
+      thread::spawn(move || exchange_sync(&conn))
+    };
+    let dropper = {
+      let conn = conn.clone();
+      thread::spawn(move || {
+        let mut open = std::pin::pin!(conn.open_async(head()));
+        let _ = open.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+      })
+    };
+    dropper.join().unwrap();
+    assert_eq!(blocking.join().unwrap(), ["head", "data", "end"]);
+    assert_eq!(exchange_sync(&conn), ["head", "data", "end"]);
+    pipe.close();
+    srv.join().unwrap();
+  }
+
+  #[test]
+  fn a_request_after_a_caller_dropped_mid_write_still_goes_out_random() {
+    shuttle::check_random(dropped_async_writer, ITERATIONS);
+  }
+
+  #[test]
+  fn a_request_after_a_caller_dropped_mid_write_still_goes_out_pct() {
+    shuttle::check_pct(dropped_async_writer, ITERATIONS, 3);
   }
 }
