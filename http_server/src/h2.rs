@@ -119,7 +119,9 @@ impl Engine {
           let (parts, body) = request.into_parts();
           let ended = body.is_end_stream();
           let protocol = parts.extensions.get::<::h2::ext::Protocol>().map(|p| p.as_str().to_owned());
-          out.events.push((id, Event::Request(RequestHead { method: parts.method, uri: parts.uri, version: Version::HTTP_2, headers: parts.headers, protocol })));
+          let mut head = RequestHead::new(parts.method, parts.uri, Version::HTTP_2, parts.headers);
+          head.protocol = protocol;
+          out.events.push((id, Event::Request(head)));
           if ended {
             out.events.push((id, Event::End));
           }

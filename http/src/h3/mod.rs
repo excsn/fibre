@@ -635,7 +635,7 @@ mod tests {
     headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
     headers.insert(HOST, HeaderValue::from_static("other.test"));
     headers.insert("x-a", HeaderValue::from_static("1"));
-    let head = RequestHead { method: Method::POST, uri: "https://example.test:8443/p?q=1".parse().unwrap(), version: Version::HTTP_3, headers, protocol: None };
+    let head = RequestHead::new(Method::POST, "https://example.test:8443/p?q=1".parse().unwrap(), Version::HTTP_3, headers);
     let frame = request_frame(&head);
     let mut b = &frame[..];
     assert_eq!(get_varint(&mut b), Some(FRAME_HEADERS));

@@ -10,6 +10,7 @@ use http::{HeaderMap, Method, StatusCode, Uri, Version};
 pub struct ExchangeId(pub u64);
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RequestHead {
   pub method: Method,
   pub uri: Uri,
@@ -17,6 +18,13 @@ pub struct RequestHead {
   pub headers: HeaderMap,
   /// The `:protocol` of an extended CONNECT over HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220), such as `websocket`.
   pub protocol: Option<String>,
+}
+
+impl RequestHead {
+  /// A head with no `:protocol`.
+  pub fn new(method: Method, uri: Uri, version: Version, headers: HeaderMap) -> Self {
+    Self { method, uri, version, headers, protocol: None }
+  }
 }
 
 #[derive(Debug, Clone)]

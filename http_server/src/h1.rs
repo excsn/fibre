@@ -225,7 +225,7 @@ impl Engine {
         self.next_id += 1;
         self.current = Some(id);
         let (parts, ()) = request.into_parts();
-        let head = RequestHead { method: parts.method, uri: parts.uri, version: parts.version, headers: parts.headers, protocol: None };
+        let head = RequestHead::new(parts.method, parts.uri, parts.version, parts.headers);
         let upgrade = asks_upgrade(&head);
         out.events.push((id, Event::Request(head)));
         let State::Recv(reply) = std::mem::replace(&mut self.state, State::Taken) else { unreachable!() };

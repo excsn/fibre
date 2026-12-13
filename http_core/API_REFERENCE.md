@@ -55,7 +55,8 @@ One request and its response on a connection.
 
 ### `RequestHead`
 
-* `pub struct RequestHead { pub method: Method, pub uri: Uri, pub version: Version, pub headers: HeaderMap, pub protocol: Option<String> }`: `protocol` is the `:protocol` of an extended CONNECT over HTTP/2 or HTTP/3, such as `websocket`.
+* `pub struct RequestHead { pub method: Method, pub uri: Uri, pub version: Version, pub headers: HeaderMap, pub protocol: Option<String> }`: `#[non_exhaustive]`. `protocol` is the `:protocol` of an extended CONNECT over HTTP/2 or HTTP/3, such as `websocket`.
+* `pub fn new(method: Method, uri: Uri, version: Version, headers: HeaderMap) -> Self`: `protocol` is `None`.
 
 ### `ResponseHead`
 

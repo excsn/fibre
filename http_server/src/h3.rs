@@ -780,7 +780,9 @@ fn request_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<RequestHead, Error> {
   }
   let path = path.ok_or_else(|| Error::Protocol("request without :path".into()))?;
   let uri = uri.path_and_query(path).build().map_err(|_| invalid(":path"))?;
-  Ok(RequestHead { method, uri, version: Version::HTTP_3, headers, protocol })
+  let mut head = RequestHead::new(method, uri, Version::HTTP_3, headers);
+  head.protocol = protocol;
+  Ok(head)
 }
 
 /// The HEADERS frame for `head`.

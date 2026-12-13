@@ -757,7 +757,9 @@ impl Prepared {
         headers.insert(http::header::COOKIE, value);
       }
     }
-    RequestHead { method: self.method.clone(), uri: self.uri.clone(), version, headers, protocol: self.protocol.clone() }
+    let mut head = RequestHead::new(self.method.clone(), self.uri.clone(), version, headers);
+    head.protocol = self.protocol.clone();
+    head
   }
 
   #[cfg(feature = "cookies")]
