@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_cache"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "ahash",
  "bench_matrix",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "cookie_store",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http_core"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "http 1.5.0",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http_server"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "fibre",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_tls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fibre_crypt",
  "libcrux-ml-kem",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_tracing"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "parking_lot 0.13.0",
  "tracing",

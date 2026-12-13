@@ -1,6 +1,6 @@
 [package]
 name = "fibre_http_server"
-version = "0.1.0"
+version = "0.7.0"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["Excerion Sun <dev@excsn.com>"]
@@ -29,7 +29,7 @@ http3 = ["dep:quinn-proto", "fibre_http_core/http3"]
 [dependencies]
 bytes = "1.12.1"
 fibre = { version = "0.7.0", path = "../channels" }
-fibre_http_core = { version = "0.1.0", path = "../http_core", features = ["rustls"] }
+fibre_http_core = { version = "0.7.0", path = "../http_core", features = ["rustls"] }
 fibre_tls = { version = "0.1.0", path = "../tls" }
 http = "1.5.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -42,6 +42,6 @@ ureq-proto = { version = "0.7.1", default-features = false, features = ["server"
 
 [dev-dependencies]
 futures-core = "0.3"
-fibre_http = { version = "0.6.2", path = "../http", features = ["http3"] }
+fibre_http = { version = "0.7.0", path = "../http", features = ["http3"] }
 rcgen = "0.14.10"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
