@@ -283,7 +283,7 @@ pub struct Response {
 impl Response {
   /// A response with `status`, no headers and an empty body.
   pub fn new(status: StatusCode) -> Self {
-    Self { head: ResponseHead { status, version: Version::HTTP_11, headers: HeaderMap::new() }, body: ResponseBody::empty() }
+    Self { head: ResponseHead::new(status, Version::HTTP_11, HeaderMap::new()), body: ResponseBody::empty() }
   }
 
   /// A 200 response with `body`.

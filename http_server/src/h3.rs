@@ -824,7 +824,7 @@ mod tests {
     let mut headers = HeaderMap::new();
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     headers.insert("x-b", HeaderValue::from_static("2"));
-    let f = response_frame(&ResponseHead { status: StatusCode::SERVICE_UNAVAILABLE, version: Version::HTTP_3, headers });
+    let f = response_frame(&ResponseHead::new(StatusCode::SERVICE_UNAVAILABLE, Version::HTTP_3, headers));
     let (kind, len, header) = frame_header(&f).unwrap();
     assert_eq!(kind, FRAME_HEADERS);
     let fields = qpack::decode(&f[header..header + len as usize]).unwrap();

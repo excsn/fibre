@@ -187,7 +187,7 @@ impl Engine {
       match Pin::new(response).poll(&mut cx) {
         Poll::Ready(Ok(response)) => {
           let (parts, body) = response.into_parts();
-          out.events.push((id, Event::Head(ResponseHead { status: parts.status, version: parts.version, headers: parts.headers })));
+          out.events.push((id, Event::Head(ResponseHead::new(parts.status, parts.version, parts.headers))));
           ex.response = None;
           ex.body = Some(body);
         }

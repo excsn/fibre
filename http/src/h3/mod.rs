@@ -450,7 +450,7 @@ fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<ResponseHead, Error>
     }
   }
   let status = status.ok_or_else(|| Error::Protocol("response without :status".into()))?;
-  Ok(ResponseHead { status, version: Version::HTTP_3, headers })
+  Ok(ResponseHead::new(status, Version::HTTP_3, headers))
 }
 
 fn has_body(head: &RequestHead) -> bool {

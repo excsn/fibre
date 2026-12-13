@@ -60,7 +60,8 @@ One request and its response on a connection.
 
 ### `ResponseHead`
 
-* `pub struct ResponseHead { pub status: StatusCode, pub version: Version, pub headers: HeaderMap }`
+* `pub struct ResponseHead { pub status: StatusCode, pub version: Version, pub headers: HeaderMap }`: `#[non_exhaustive]`.
+* `pub fn new(status: StatusCode, version: Version, headers: HeaderMap) -> Self`
 
 ### `NetAction`
 
@@ -94,6 +95,8 @@ Module `io`. Every socket is non-blocking.
 
 ### `Io`
 
+`#[non_exhaustive]`.
+
 * `Plain(TcpStream)`
 * `Udp(UdpSocket)`: connected to its peer. Each read and write is one datagram.
 * `Tls(Box<(TcpStream, rustls::Connection)>)`: under `rustls`. Either side of TLS.
@@ -111,7 +114,7 @@ Module `io`. Every socket is non-blocking.
 
 ### `Writer`
 
-The writing side of a socket.
+The writing side of a socket. `#[non_exhaustive]`.
 
 * `pub fn write(&self, buf: &[u8]) -> io::Result<usize>`: on `Udp`, one datagram.
 
@@ -145,7 +148,7 @@ A socket's registration with a tokio runtime. Registers on the first wait and ag
 
 ### `Waitable`
 
-What a connection waits on. `Clone`.
+What a connection waits on. `Clone`. `#[non_exhaustive]`.
 
 * `Fd(RawFd)`
 * `Model(Arc<io::model::Pipe>)`: under `--cfg shuttle` only.

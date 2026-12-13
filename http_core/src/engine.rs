@@ -28,10 +28,17 @@ impl RequestHead {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ResponseHead {
   pub status: StatusCode,
   pub version: Version,
   pub headers: HeaderMap,
+}
+
+impl ResponseHead {
+  pub fn new(status: StatusCode, version: Version, headers: HeaderMap) -> Self {
+    Self { status, version, headers }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

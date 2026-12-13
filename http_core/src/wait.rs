@@ -59,6 +59,7 @@ pub fn block(fd: RawFd, interest: Interest, deadline: Option<Instant>) -> io::Re
 
 /// What a connection waits on: its socket, or under shuttle a model pipe.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Waitable {
   Fd(RawFd),
   #[cfg(shuttle)]

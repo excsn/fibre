@@ -955,7 +955,7 @@ mod model {
         input.advance(end + 1);
         let id: u64 = token.trim_start_matches('A').parse().unwrap();
         if self.open.remove(&id) {
-          let head = ResponseHead { status: StatusCode::OK, version: Version::HTTP_2, headers: HeaderMap::new() };
+          let head = ResponseHead::new(StatusCode::OK, Version::HTTP_2, HeaderMap::new());
           out.events.push((ExchangeId(id), Event::Head(head)));
           out.events.push((ExchangeId(id), Event::Data(Bytes::from_static(b"ok"))));
           out.events.push((ExchangeId(id), Event::End));

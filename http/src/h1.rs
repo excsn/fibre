@@ -269,7 +269,7 @@ impl engine::Engine for Engine {
             input.advance(used);
             let (parts, ()) = response.into_parts();
             if let Some(id) = self.current {
-              out.events.push((id, Event::Head(ResponseHead { status: parts.status, version: parts.version, headers: parts.headers })));
+              out.events.push((id, Event::Head(ResponseHead::new(parts.status, parts.version, parts.headers))));
             }
             self.after_head(call.proceed(), out);
           }

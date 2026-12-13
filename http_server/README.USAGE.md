@@ -376,7 +376,7 @@ let mut input = BytesMut::from(&b"GET / HTTP/1.1\r\nhost: a.test\r\n\r\n"[..]);
 engine.on_input(Input::Stream(&mut input), std::time::Instant::now(), &mut out);
 let (id, Event::Request(head)) = out.events.remove(0) else { unreachable!() };
 println!("{} {}", head.method, head.uri);
-let head = ResponseHead { status: http::StatusCode::NO_CONTENT, version: http::Version::HTTP_11, headers: Default::default() };
+let head = ResponseHead::new(http::StatusCode::NO_CONTENT, http::Version::HTTP_11, Default::default());
 engine.respond(id, head, true, &mut out)?;
 for action in out.net.drain(..) {
   if let NetAction::Send(bytes) = action {

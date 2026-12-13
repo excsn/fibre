@@ -9,6 +9,7 @@ use bytes::BytesMut;
 use crate::wait::Interest;
 
 /// The writing side of a connection's socket.
+#[non_exhaustive]
 pub enum Writer {
   Tcp(TcpStream),
   /// Each `write` sends one datagram.
@@ -31,6 +32,7 @@ impl Writer {
   }
 }
 
+#[non_exhaustive]
 pub enum Io {
   Plain(TcpStream),
   /// A UDP socket connected to its peer. QUIC's TLS runs inside the engine.

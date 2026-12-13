@@ -225,7 +225,7 @@ A protocol engine: bytes or datagrams in, events and bytes or datagrams out, no 
 * `Input<'a>`: `Stream(&'a mut BytesMut)` or `Datagram(BytesMut)`. `#[non_exhaustive]`. A stream engine is called with an empty `Stream` after `consumed`.
 * `Capacity`: `Unique { available: bool }` or `Shared { open: usize, max: usize }`. `#[non_exhaustive]`.
 * `RequestHead { method, uri, version, headers, protocol }`: `#[non_exhaustive]`, built with `RequestHead::new(method, uri, version, headers)`.
-* `ResponseHead { status, version, headers }`
+* `ResponseHead { status, version, headers }`: `#[non_exhaustive]`, built with `ResponseHead::new(status, version, headers)`.
 * `OpenError`: `Full`, `GoingAway`, `Closed`. `#[non_exhaustive]`.
 * `NetAction`: `Send(Bytes)`, `Datagram(Bytes)`, `Flush`, `Close`. `#[non_exhaustive]`. `Datagram` is one UDP datagram.
 * `Event`: `Informational(ResponseHead)`, `Head(ResponseHead)`, `Data(Bytes)`, `Trailers(HeaderMap)`, `End`, `Reset(Error)`, `Writable`. `#[non_exhaustive]`.
