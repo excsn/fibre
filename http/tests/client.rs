@@ -616,6 +616,39 @@ mod tls {
     addr
   }
 
+  /// A server that holds its first connection without answering the handshake and serves HTTP/1.1 on the rest.
+  pub fn server_stalling_first() -> TlsServer {
+    let (config, root) = config(&[b"http/1.1"]);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+      rt.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let mut first = true;
+        loop {
+          let (sock, _) = listener.accept().await.unwrap();
+          if std::mem::take(&mut first) {
+            tokio::spawn(async move {
+              tokio::time::sleep(Duration::from_secs(30)).await;
+              drop(sock);
+            });
+            continue;
+          }
+          let acceptor = acceptor.clone();
+          tokio::spawn(async move {
+            if let Ok(tls) = acceptor.accept(sock).await {
+              serve_h1_async(tls).await;
+            }
+          });
+        }
+      });
+    });
+    TlsServer { addr, root }
+  }
+
   async fn serve_h1_async<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: T) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut io = tokio::io::BufReader::new(io);
@@ -1142,6 +1175,21 @@ async fn a_dropped_http1_request_gives_its_connection_back_to_the_host_limit() {
     let r = client.get(url(s.addr, "/")).timeout(Duration::from_secs(3)).send().await.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
     assert_eq!(r.text().await.unwrap(), "hello");
   }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_dropped_while_dialing_gives_its_place_in_the_host_limit_back() {
+  let s = tls::server_stalling_first();
+  let pool = Pool::builder().max_per_host(1).build();
+  let client = AsyncClient::builder().pool(&pool).add_root_certificate(s.root.clone()).build_async().unwrap();
+  let u = format!("https://localhost:{}/", s.addr.port());
+  let c = client.clone();
+  let first = u.clone();
+  let dialing = tokio::spawn(async move { c.get(first).send().await.map(|r| r.status()) });
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  dialing.abort();
+  let r = client.get(u).timeout(Duration::from_secs(3)).send().await.unwrap();
+  assert_eq!(r.text().await.unwrap(), "hello");
 }
 
 /// Drops a request to `path` on a one-stream HTTP/2 connection once it is under way, then asks again on the same connection.

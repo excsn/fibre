@@ -188,6 +188,23 @@ impl Drop for Lease {
   }
 }
 
+/// The place `reserve` took for a dial in progress. Dropped with the dial, as when the caller's future is dropped, it gives the place back.
+struct Reservation<'a> {
+  host: &'a Host,
+  h3: bool,
+}
+
+impl Drop for Reservation<'_> {
+  fn drop(&mut self) {
+    if self.h3 {
+      self.host.h3_dialing.store(false, Ordering::Release);
+    }
+    self.host.count.fetch_sub(1, Ordering::AcqRel);
+    self.host.dialing.fetch_sub(1, Ordering::AcqRel);
+    self.host.notify.notify_all();
+  }
+}
+
 enum Found {
   Lease(Lease),
   Dial,
@@ -429,10 +446,18 @@ impl Pool {
       };
       match found {
         Found::Lease(lease) => return Ok(lease),
-        Found::Dial => return self.dialed(&host, dial::dial_async(dialer, key, deadline).await),
+        Found::Dial => {
+          let reservation = Reservation { host: &host, h3: false };
+          let dialed = dial::dial_async(dialer, key, deadline).await;
+          std::mem::forget(reservation);
+          return self.dialed(&host, dialed);
+        }
         #[cfg(feature = "http3")]
         Found::DialH3(target) => {
-          if let Some(r) = self.dialed_h3(&host, &target, dial::dial_h3_async(dialer, key, &target, deadline).await) {
+          let reservation = Reservation { host: &host, h3: true };
+          let dialed = dial::dial_h3_async(dialer, key, &target, deadline).await;
+          std::mem::forget(reservation);
+          if let Some(r) = self.dialed_h3(&host, &target, dialed) {
             return r;
           }
         }
