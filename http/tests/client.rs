@@ -216,6 +216,15 @@ mod h2c {
   }
 
   pub fn server_with(max_streams: Option<u32>) -> H2Server {
+    server_tuned(max_streams, None)
+  }
+
+  /// A server that grants `window` bytes to each stream and to the connection and pauses its reading as `Pausing` does.
+  pub fn server_with_window(window: u32) -> H2Server {
+    server_tuned(None, Some(window))
+  }
+
+  fn server_tuned(max_streams: Option<u32>, window: Option<u32>) -> H2Server {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -228,11 +237,65 @@ mod h2c {
         loop {
           let (sock, _) = listener.accept().await.unwrap();
           count.fetch_add(1, Ordering::SeqCst);
-          tokio::spawn(serve_limited(sock, max_streams));
+          match window {
+            Some(_) => tokio::spawn(serve_tuned(Pausing::new(sock), max_streams, window)),
+            None => tokio::spawn(serve_tuned(sock, max_streams, window)),
+          };
         }
       });
     });
     H2Server { addr, accepted }
+  }
+
+  /// A socket that stops reading for `PAUSE` after its first MiB and after every `PAUSE_EVERY` bytes from there, so the peer's sends back up.
+  pub struct Pausing<T> {
+    io: T,
+    read: usize,
+    next_pause: usize,
+    pause: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+  }
+
+  const PAUSE_EVERY: usize = 8 * 1024 * 1024;
+  const PAUSE: Duration = Duration::from_millis(300);
+
+  impl<T> Pausing<T> {
+    pub fn new(io: T) -> Self {
+      Self { io, read: 0, next_pause: 1024 * 1024, pause: None }
+    }
+  }
+
+  impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Pausing<T> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+      let this = &mut *self;
+      if this.read >= this.next_pause {
+        this.next_pause += PAUSE_EVERY;
+        this.pause = Some(Box::pin(tokio::time::sleep(PAUSE)));
+      }
+      if let Some(p) = this.pause.as_mut() {
+        if std::future::Future::poll(p.as_mut(), cx).is_pending() {
+          return std::task::Poll::Pending;
+        }
+        this.pause = None;
+      }
+      let before = buf.filled().len();
+      let r = std::pin::Pin::new(&mut this.io).poll_read(cx, buf);
+      this.read += buf.filled().len() - before;
+      r
+    }
+  }
+
+  impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Pausing<T> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+      std::pin::Pin::new(&mut self.io).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+      std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
   }
 
   pub async fn serve<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(io: T) {
@@ -240,9 +303,16 @@ mod h2c {
   }
 
   pub async fn serve_limited<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(io: T, max_streams: Option<u32>) {
+    serve_tuned(io, max_streams, None).await
+  }
+
+  async fn serve_tuned<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(io: T, max_streams: Option<u32>, window: Option<u32>) {
     let mut builder = h2::server::Builder::new();
     if let Some(n) = max_streams {
       builder.max_concurrent_streams(n);
+    }
+    if let Some(w) = window {
+      builder.initial_window_size(w).initial_connection_window_size(w);
     }
     let Ok(mut conn) = builder.handshake(io).await else { return };
     while let Some(Ok((req, mut respond))) = conn.accept().await {
@@ -256,6 +326,10 @@ mod h2c {
           drop(body);
           return;
         }
+        if path == "/hold" {
+          tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+
         let mut got = Vec::new();
         while let Some(Ok(chunk)) = body.data().await {
           let _ = body.flow_control().release_capacity(chunk.len());
@@ -376,6 +450,12 @@ mod tls {
   }
 
   pub fn server(alpn: &[&[u8]]) -> TlsServer {
+    let (config, root) = config(alpn);
+    TlsServer { addr: listen(config), root }
+  }
+
+  /// A server configuration for `localhost` offering `alpn`, with the root that verifies it.
+  pub fn config(alpn: &[&[u8]]) -> (rustls::ServerConfig, Vec<u8>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let root = cert.cert.der().to_vec();
     let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
@@ -386,7 +466,7 @@ mod tls {
       .with_single_cert(vec![cert.cert.der().clone()], key)
       .unwrap();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    TlsServer { addr: listen(config), root }
+    (config, root)
   }
 
   pub struct MtlsServer {
@@ -583,6 +663,315 @@ async fn tls_sends_a_body_larger_than_the_tls_send_buffer_async() {
   let up: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
   let echoed = client.post(format!("https://localhost:{}/echo", s.addr.port())).body(up.clone()).send().await.unwrap().bytes().await.unwrap();
   assert_eq!(echoed.as_ref(), up.as_slice());
+}
+
+/// Sizes at and past the 65,535-byte initial HTTP/2 window, so every response needs a WINDOW_UPDATE from the client.
+const PAST_THE_WINDOW: [usize; 3] = [65_536, 66_560, 200_000];
+const CONCURRENT: usize = 8;
+const ROUNDS: usize = 3;
+const PER_REQUEST: Duration = Duration::from_secs(5);
+
+fn echo_body(i: usize, size: usize) -> Vec<u8> {
+  (0..size).map(|n| ((n + i) % 251) as u8).collect()
+}
+
+/// Sends `CONCURRENT` echoes of `size` bytes on one connection at once and returns each result.
+async fn concurrent_echoes_async(client: &AsyncClient, url: &str, size: usize) -> Vec<Result<(), String>> {
+  let mut tasks = Vec::new();
+  for i in 0..CONCURRENT {
+    let c = client.clone();
+    let u = url.to_string();
+    tasks.push(tokio::spawn(async move {
+      let body = echo_body(i, size);
+      let r = c.post(u).body(body.clone()).send().await.map_err(|e| format!("send: {e:?}"))?;
+      let got = r.bytes().await.map_err(|e| format!("body: {e:?}"))?;
+      if got.as_ref() == body.as_slice() { Ok(()) } else { Err(format!("{} bytes back", got.len())) }
+    }));
+  }
+  let mut results = Vec::new();
+  for t in tasks {
+    results.push(match tokio::time::timeout(PER_REQUEST * 2, t).await {
+      Ok(Ok(r)) => r,
+      Ok(Err(e)) => Err(format!("task: {e}")),
+      Err(_) => Err("no answer".into()),
+    });
+  }
+  results
+}
+
+fn concurrent_echoes_sync(client: &SyncClient, url: &str, size: usize) -> Vec<Result<(), String>> {
+  let (tx, rx) = std::sync::mpsc::channel();
+  for i in 0..CONCURRENT {
+    let c = client.clone();
+    let u = url.to_string();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+      let body = echo_body(i, size);
+      let r = c.post(u).body(body.clone()).send().map_err(|e| format!("send: {e:?}")).and_then(|r| r.bytes().map_err(|e| format!("body: {e:?}")));
+      let _ = tx.send(r.and_then(|got| if got.as_ref() == body.as_slice() { Ok(()) } else { Err(format!("{} bytes back", got.len())) }));
+    });
+  }
+  drop(tx);
+  let until = Instant::now() + PER_REQUEST * 2;
+  (0..CONCURRENT).map(|_| rx.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Err("no answer".into()))).collect()
+}
+
+fn assert_all_echoed(results: Vec<Result<(), String>>, size: usize, round: usize) {
+  let failed: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+  assert!(failed.is_empty(), "{size} bytes, round {round}: {} of {CONCURRENT} failed: {failed:?}", failed.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2c_concurrent_responses_past_the_window_all_complete() {
+  let s = h2c::server();
+  let client = AsyncClient::builder().http2_prior_knowledge().timeout(PER_REQUEST).build_async().unwrap();
+  for size in PAST_THE_WINDOW {
+    for round in 0..ROUNDS {
+      assert_all_echoed(concurrent_echoes_async(&client, &url(s.addr, "/echo"), size).await, size, round);
+    }
+  }
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn h2c_concurrent_responses_past_the_window_all_complete_sync() {
+  let s = h2c::server();
+  let client = SyncClient::builder().pool(&Pool::default()).http2_prior_knowledge().timeout(PER_REQUEST).build_sync().unwrap();
+  for size in PAST_THE_WINDOW {
+    for round in 0..ROUNDS {
+      assert_all_echoed(concurrent_echoes_sync(&client, &url(s.addr, "/echo"), size), size, round);
+    }
+  }
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_concurrent_responses_past_the_window_all_complete() {
+  let s = tls::server(&[b"h2"]);
+  let client = AsyncClient::builder().add_root_certificate(s.root.clone()).timeout(PER_REQUEST).build_async().unwrap();
+  let u = format!("https://localhost:{}/echo", s.addr.port());
+  for size in PAST_THE_WINDOW {
+    for round in 0..ROUNDS {
+      assert_all_echoed(concurrent_echoes_async(&client, &u, size).await, size, round);
+    }
+  }
+}
+
+#[test]
+fn tls_concurrent_responses_past_the_window_all_complete_sync() {
+  let s = tls::server(&[b"h2"]);
+  let client = SyncClient::builder().pool(&Pool::default()).add_root_certificate(s.root.clone()).timeout(PER_REQUEST).build_sync().unwrap();
+  let u = format!("https://localhost:{}/echo", s.addr.port());
+  for size in PAST_THE_WINDOW {
+    for round in 0..ROUNDS {
+      assert_all_echoed(concurrent_echoes_sync(&client, &u, size), size, round);
+    }
+  }
+}
+
+/// An HTTP/2 server written frame by frame. On a request for `/a` it answers a head and no body. On a request for `/b` it writes, in one go, `BURST_FRAMES` frames of an unknown type, which a client must ignore, then `/b`'s whole response.
+mod burst {
+  use super::*;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  pub const BURST_FRAMES: usize = 5;
+  const UNKNOWN: u8 = 0xfa;
+  const HEADERS: u8 = 1;
+  const SETTINGS: u8 = 4;
+  const END_STREAM: u8 = 0x1;
+  const END_HEADERS: u8 = 0x4;
+  /// HPACK `:status: 200`, static table entry 8.
+  const STATUS_200: u8 = 0x88;
+
+  fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(9 + payload.len());
+    f.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    f.push(kind);
+    f.push(flags);
+    f.extend_from_slice(&stream.to_be_bytes());
+    f.extend_from_slice(payload);
+    f
+  }
+
+  pub async fn serve<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut io: T) {
+    let mut preface = [0u8; 24];
+    if io.read_exact(&mut preface).await.is_err() {
+      return;
+    }
+    if io.write_all(&frame(SETTINGS, 0, 0, &[])).await.is_err() {
+      return;
+    }
+    let mut paths = 0;
+    loop {
+      let mut head = [0u8; 9];
+      if io.read_exact(&mut head).await.is_err() {
+        return;
+      }
+      let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+      let mut payload = vec![0u8; len];
+      if io.read_exact(&mut payload).await.is_err() {
+        return;
+      }
+      let stream = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7fff_ffff;
+      let out = match head[3] {
+        SETTINGS if head[4] == 0 => frame(SETTINGS, 1, 0, &[]),
+        HEADERS => {
+          paths += 1;
+          if paths == 1 {
+            frame(HEADERS, END_HEADERS, stream, &[STATUS_200])
+          } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut out = Vec::new();
+            for _ in 0..BURST_FRAMES {
+              out.extend(frame(UNKNOWN, 0, 0, &[0u8; 16_384]));
+            }
+            out.extend(frame(HEADERS, END_HEADERS | END_STREAM, stream, &[STATUS_200]));
+            out
+          }
+        }
+        _ => continue,
+      };
+      if io.write_all(&out).await.is_err() || io.flush().await.is_err() {
+        return;
+      }
+    }
+  }
+
+  pub fn server(tls: Option<rustls::ServerConfig>) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tls.map(|c| tokio_rustls::TlsAcceptor::from(Arc::new(c)));
+    std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+      rt.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        loop {
+          let (sock, _) = listener.accept().await.unwrap();
+          let acceptor = acceptor.clone();
+          tokio::spawn(async move {
+            match acceptor {
+              Some(a) => {
+                if let Ok(tls) = a.accept(sock).await {
+                  serve(tls).await;
+                }
+              }
+              None => serve(sock).await,
+            }
+          });
+        }
+      });
+    });
+    addr
+  }
+}
+
+async fn a_response_behind_a_burst_past_one_turn_arrives_async(client: AsyncClient, base: String) {
+  let a = client.get(format!("{base}/a")).send().await.unwrap();
+  assert_eq!(a.version(), Version::HTTP_2);
+  let b = tokio::time::timeout(PER_REQUEST * 2, client.get(format!("{base}/b")).send()).await.expect("the request returned");
+  assert_eq!(b.map(|r| r.status().as_u16()), Ok(200));
+  drop(a);
+}
+
+fn a_response_behind_a_burst_past_one_turn_arrives_sync(client: SyncClient, base: String) {
+  let a = client.get(format!("{base}/a")).send().unwrap();
+  assert_eq!(a.version(), Version::HTTP_2);
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let _ = tx.send(client.get(format!("{base}/b")).send().map(|r| r.status().as_u16()));
+  });
+  assert_eq!(rx.recv_timeout(PER_REQUEST * 2).expect("the request returned"), Ok(200));
+  drop(a);
+}
+
+/// Connections per burst test, since the stall it pins shows on some connections only.
+const BURST_ROUNDS: usize = 20;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2c_a_response_behind_a_burst_past_one_turn_arrives() {
+  let addr = burst::server(None);
+  for _ in 0..BURST_ROUNDS {
+    let client = AsyncClient::builder().pool(&Pool::default()).http2_prior_knowledge().timeout(PER_REQUEST).build_async().unwrap();
+    a_response_behind_a_burst_past_one_turn_arrives_async(client, format!("http://{addr}")).await;
+  }
+}
+
+#[test]
+fn h2c_a_response_behind_a_burst_past_one_turn_arrives_sync() {
+  let addr = burst::server(None);
+  for _ in 0..BURST_ROUNDS {
+    let client = SyncClient::builder().pool(&Pool::default()).http2_prior_knowledge().timeout(PER_REQUEST).build_sync().unwrap();
+    a_response_behind_a_burst_past_one_turn_arrives_sync(client, format!("http://{addr}"));
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tls_a_response_behind_a_burst_past_one_turn_arrives() {
+  let (config, root) = tls::config(&[b"h2"]);
+  let addr = burst::server(Some(config));
+  for _ in 0..BURST_ROUNDS {
+    let client = AsyncClient::builder().pool(&Pool::default()).add_root_certificate(root.clone()).timeout(PER_REQUEST).build_async().unwrap();
+    a_response_behind_a_burst_past_one_turn_arrives_async(client, format!("https://localhost:{}", addr.port())).await;
+  }
+}
+
+#[test]
+fn tls_a_response_behind_a_burst_past_one_turn_arrives_sync() {
+  let (config, root) = tls::config(&[b"h2"]);
+  let addr = burst::server(Some(config));
+  for _ in 0..BURST_ROUNDS {
+    let client = SyncClient::builder().pool(&Pool::default()).add_root_certificate(root.clone()).timeout(PER_REQUEST).build_sync().unwrap();
+    a_response_behind_a_burst_past_one_turn_arrives_sync(client, format!("https://localhost:{}", addr.port()));
+  }
+}
+
+const UPLOAD: usize = 16 * 1024 * 1024;
+const WIDE_WINDOW: u32 = 32 * 1024 * 1024;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h2c_an_upload_past_the_socket_buffer_flows_while_another_request_waits() {
+  let s = h2c::server_with_window(WIDE_WINDOW);
+  let client = AsyncClient::builder().http2_prior_knowledge().timeout(PER_REQUEST).build_async().unwrap();
+  assert_eq!(client.get(url(s.addr, "/")).send().await.unwrap().text().await.unwrap(), "hello");
+  let up = echo_body(0, UPLOAD);
+  for round in 0..ROUNDS {
+    let waiting = client.clone();
+    let hold = url(s.addr, "/hold");
+    let held = tokio::spawn(async move { waiting.get(hold).timeout(Duration::from_secs(20)).send().await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let r = tokio::time::timeout(PER_REQUEST * 2, async { client.post(url(s.addr, "/echo")).body(up.clone()).send().await?.bytes().await }).await;
+    held.abort();
+    let echoed = r.unwrap_or_else(|_| panic!("round {round}: the upload finished")).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+    assert!(echoed.as_ref() == up.as_slice(), "round {round}: {} bytes back", echoed.len());
+  }
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn h2c_an_upload_past_the_socket_buffer_flows_while_another_request_waits_sync() {
+  let s = h2c::server_with_window(WIDE_WINDOW);
+  let client = SyncClient::builder().pool(&Pool::default()).http2_prior_knowledge().timeout(PER_REQUEST).build_sync().unwrap();
+  assert_eq!(client.get(url(s.addr, "/")).send().unwrap().text().unwrap(), "hello");
+  for round in 0..ROUNDS {
+    let waiting = client.clone();
+    let hold = url(s.addr, "/hold");
+    std::thread::spawn(move || {
+      let _ = waiting.get(hold).send();
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = client.clone();
+    let u = url(s.addr, "/echo");
+    std::thread::spawn(move || {
+      let up = echo_body(0, UPLOAD);
+      let r = c.post(u).body(up.clone()).send().and_then(|r| r.bytes()).map(|got| got.as_ref() == up.as_slice());
+      let _ = tx.send(r);
+    });
+    let r = rx.recv_timeout(PER_REQUEST * 2).unwrap_or_else(|_| panic!("round {round}: the upload finished"));
+    assert_eq!(r, Ok(true), "round {round}");
+  }
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

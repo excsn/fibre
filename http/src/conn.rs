@@ -101,6 +101,8 @@ pub(crate) struct State {
   writing: bool,
   /// Body bytes were consumed since the engine last ran.
   consumed: bool,
+  /// The last turn stopped at `TURN_READ` and the socket may hold more. An async wait would not report it again.
+  more: bool,
   out: Output,
   slots: HashMap<ExchangeId, Slot>,
   leader: bool,
@@ -217,6 +219,7 @@ impl State {
         }
       }
     }
+    self.more = taken >= TURN_READ && !self.closed;
     if !got {
       crate::diag::bump(crate::diag::C::EmptyTurn);
     }
@@ -249,6 +252,7 @@ impl State {
         }
       }
     }
+    self.more = taken >= TURN_READ && !self.closed;
     if !got {
       crate::diag::bump(crate::diag::C::EmptyTurn);
     }
@@ -397,6 +401,7 @@ impl Conn {
         wire,
         writing: false,
         consumed: false,
+        more: false,
         out: Output::default(),
         slots: HashMap::new(),
         leader: false,
@@ -723,9 +728,10 @@ impl Conn {
             return Ok(r);
           }
           let (until, engine_timer) = st.wait_until(deadline);
+          let more = st.more;
           let left = self.release(st);
           let interest = Interest { read: true, write: interest.write || left };
-          let ready = wait::block_on(&self.waitable, interest, until);
+          let ready = if more && until.is_none_or(|u| Instant::now() < u) { Ok(true) } else { wait::block_on(&self.waitable, interest, until) };
           st = self.st.lock();
           match ready {
             Ok(true) => {}
@@ -747,7 +753,19 @@ impl Conn {
       if let Some(slot) = st.slots.get_mut(&id) {
         slot.waiter = Waiter::Thread(thread::current());
       }
-      self.release(st);
+      if self.release(st) {
+        // The leader may be waiting to read only, so bytes the socket did not take wait for room here.
+        match wait::block_on(&self.waitable, Interest { read: false, write: true }, deadline) {
+          Ok(true) => continue,
+          Ok(false) => return Err(Error::Timeout),
+          Err(e) => {
+            let mut st = self.st.lock();
+            st.broken(e);
+            self.note(&st);
+            return Err(st.closed_error());
+          }
+        }
+      }
       match deadline {
         Some(d) => {
           let now = Instant::now();
@@ -796,9 +814,10 @@ impl Conn {
             return Ok(r);
           }
           let (until, engine_timer) = st.wait_until(deadline);
+          let more = st.more;
           let left = self.release_async(st).await;
           let interest = Interest { read: true, write: interest.write || left };
-          let ready = self.reg.wait_on(&self.waitable, interest, until).await;
+          let ready = if more && until.is_none_or(|u| Instant::now() < u) { Ok(true) } else { self.reg.wait_on(&self.waitable, interest, until).await };
           st = self.st.lock_async().await;
           match ready {
             Ok(true) => {}
@@ -823,7 +842,19 @@ impl Conn {
       if let Some(slot) = st.slots.get_mut(&id) {
         slot.waiter = Waiter::Signal(signal.clone());
       }
-      self.release_async(st).await;
+      if self.release_async(st).await {
+        // The leader may be waiting to read only, so bytes the socket did not take wait for room here.
+        match self.reg.wait_on(&self.waitable, Interest { read: false, write: true }, deadline).await {
+          Ok(true) => continue,
+          Ok(false) => return Err(Error::Timeout),
+          Err(e) => {
+            let mut st = self.st.lock_async().await;
+            st.broken(e);
+            self.note(&st);
+            return Err(st.closed_error());
+          }
+        }
+      }
       let parked = signal.wait();
       match deadline {
         Some(d) => {
