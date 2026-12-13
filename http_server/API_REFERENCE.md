@@ -124,7 +124,7 @@ The connection a request arrived on. `Clone`.
 * `pub fn headers(&self) -> &HeaderMap`
 * `pub fn headers_mut(&mut self) -> &mut HeaderMap`
 
-A whole or empty body gets `content-length` unless the response has `content-length` or `transfer-encoding` or its status is 1xx, 204 or 304. A streamed body has none: HTTP/1.1 sends it chunked. A response to HEAD sends no body. `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade` are dropped from HTTP/2 and HTTP/3 responses.
+A 101 answering an HTTP/1.1 upgrade request switches the connection to a byte stream: the request body carries the client's bytes and the response body is sent unframed until it ends, which closes the connection. A 101 with an empty body closes the connection after the head. A whole or empty body gets `content-length` unless the response has `content-length` or `transfer-encoding` or its status is 1xx, 204 or 304. A streamed body has none: HTTP/1.1 sends it chunked. A response to HEAD sends no body. `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade` are dropped from HTTP/2 and HTTP/3 responses.
 
 ### `ResponseBody`
 
@@ -204,7 +204,7 @@ Under `http1`. One exchange at a time.
 
 * `pub fn new() -> Engine`
 
-A request head over 64 KiB is answered 431 and a malformed request 400, then the connection closes. `Expect: 100-continue` is answered `100 Continue` at once. A response given before the request body ends is sent once it ends. A response body shorter than its `content-length` closes the connection. `reset` closes the connection. `next_deadline` is always `None`.
+A request head over 64 KiB is answered 431 and a malformed request 400, then the connection closes. A request with `Upgrade` and a `Connection` header naming `upgrade` has no `Event::End` until it is answered. Answered 101, the head is sent as given, later input arrives as `Event::Data` and `send_body` writes bytes unframed. `on_eof` then raises `Event::End` and `send_body` with `end` closes the connection. Answered otherwise, `Event::End` follows at once and the exchange is ordinary HTTP. `Expect: 100-continue` is answered `100 Continue` at once. A response given before the request body ends is sent once it ends. A response body shorter than its `content-length` closes the connection. `reset` closes the connection. `next_deadline` is always `None`.
 
 ### `h2::Engine`
 

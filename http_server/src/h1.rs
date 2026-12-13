@@ -1,11 +1,11 @@
 //! HTTP/1.1 server engine over `ureq-proto`'s server state machine.
 //!
-//! One exchange at a time. A pipelined request waits in the input until the response before it is complete. `ureq-proto` sends the response head only once the request body has been read, so a response given early waits for the end of the body. A `Expect: 100-continue` request is answered `100 Continue` at once.
+//! One exchange at a time. An `Upgrade` request answered 101 turns the connection into a byte stream: the bytes after the request arrive as the request body and the response body goes out as it is, until either side ends it. A pipelined request waits in the input until the response before it is complete. `ureq-proto` sends the response head only once the request body has been read, so a response given early waits for the end of the body. A `Expect: 100-continue` request is answered `100 Continue` at once.
 
 use std::time::Instant;
 
 use bytes::{Buf, Bytes};
-use http::header::CONNECTION;
+use http::header::{CONNECTION, UPGRADE};
 use http::{HeaderValue, Version};
 use ureq_proto::server::state::{Cleanup, ProvideResponse, RecvBody, RecvRequest, SendBody};
 use ureq_proto::server::{RecvRequestResult, Reply, SendResponseResult};
@@ -25,6 +25,8 @@ enum State {
   /// The request is read and the response head has not been given.
   Provide(Reply<ProvideResponse>),
   SendBody(Reply<SendBody>),
+  /// Answered 101: bytes pass both ways unframed.
+  Upgraded,
   /// Held only while a step moves the state machine on.
   Taken,
   Closed,
@@ -39,12 +41,14 @@ pub struct Engine {
   unconsumed: usize,
   /// Close once the current exchange completes.
   closing: bool,
+  /// The current request asked to upgrade and has no body, so its end waits for the answer: a 101 keeps it open as the stream from the client.
+  upgrade: bool,
   scratch: Vec<u8>,
 }
 
 impl Engine {
   pub fn new() -> Self {
-    Self { state: State::Recv(fresh()), current: None, next_id: 1, early: None, unconsumed: 0, closing: false, scratch: vec![0; SCRATCH] }
+    Self { state: State::Recv(fresh()), current: None, next_id: 1, early: None, unconsumed: 0, closing: false, upgrade: false, scratch: vec![0; SCRATCH] }
   }
 
   fn shut(&mut self, error: Option<Error>, out: &mut Output) {
@@ -221,7 +225,9 @@ impl Engine {
         self.next_id += 1;
         self.current = Some(id);
         let (parts, ()) = request.into_parts();
-        out.events.push((id, Event::Request(RequestHead { method: parts.method, uri: parts.uri, version: parts.version, headers: parts.headers })));
+        let head = RequestHead { method: parts.method, uri: parts.uri, version: parts.version, headers: parts.headers };
+        let upgrade = asks_upgrade(&head);
+        out.events.push((id, Event::Request(head)));
         let State::Recv(reply) = std::mem::replace(&mut self.state, State::Taken) else { unreachable!() };
         match reply.proceed() {
           Some(RecvRequestResult::Send100(send100)) => match send100.accept(&mut self.scratch) {
@@ -233,7 +239,11 @@ impl Engine {
           },
           Some(RecvRequestResult::RecvBody(body)) => self.state = State::Body(body),
           Some(RecvRequestResult::ProvideResponse(provide)) => {
-            out.events.push((id, Event::End));
+            if upgrade {
+              self.upgrade = true;
+            } else {
+              out.events.push((id, Event::End));
+            }
             self.state = State::Provide(provide);
           }
           None => self.fail(Error::Protocol("request could not proceed".into()), out),
@@ -253,6 +263,45 @@ impl Engine {
       }
     }
   }
+}
+
+impl Engine {
+  /// Sends the 101 head as given and leaves HTTP. With `end` there is nothing to send, so the connection closes.
+  fn switch(&mut self, head: ResponseHead, end: bool, out: &mut Output) {
+    let mut written = format!("HTTP/1.1 101 {}\r\n", head.status.canonical_reason().unwrap_or("Switching Protocols")).into_bytes();
+    for (name, value) in &head.headers {
+      written.extend_from_slice(name.as_str().as_bytes());
+      written.extend_from_slice(b": ");
+      written.extend_from_slice(value.as_bytes());
+      written.extend_from_slice(b"\r\n");
+    }
+    written.extend_from_slice(b"\r\n");
+    out.net.push(NetAction::Send(Bytes::from(written)));
+    self.state = State::Upgraded;
+    if end {
+      self.current = None;
+      self.shut(None, out);
+    }
+  }
+
+  /// Hands the client's bytes to the handler while the window allows.
+  fn read_upgraded(&mut self, input: &mut bytes::BytesMut, out: &mut Output) {
+    let room = WINDOW.saturating_sub(self.unconsumed);
+    if room == 0 || input.is_empty() {
+      return;
+    }
+    let data = input.split_to(input.len().min(room)).freeze();
+    self.unconsumed += data.len();
+    if let Some(id) = self.current {
+      out.events.push((id, Event::Data(data)));
+    }
+  }
+}
+
+fn asks_upgrade(head: &RequestHead) -> bool {
+  head.version == Version::HTTP_11
+    && head.headers.contains_key(UPGRADE)
+    && head.headers.get_all(CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
 }
 
 impl Default for Engine {
@@ -281,6 +330,10 @@ impl ServerEngine for Engine {
         State::Recv(_) if input.is_empty() => false,
         State::Recv(_) => self.read_request(input, out),
         State::Body(_) => self.read_body(input, out),
+        State::Upgraded => {
+          self.read_upgraded(input, out);
+          false
+        }
         _ => false,
       };
       if !progressed {
@@ -295,6 +348,11 @@ impl ServerEngine for Engine {
       State::Body(_) => self.fail(Error::Closed, out),
       // The client may half-close once its request is sent. The response still goes out, then the connection closes.
       State::Provide(_) | State::SendBody(_) => self.closing = true,
+      State::Upgraded => {
+        if let Some(id) = self.current {
+          out.events.push((id, Event::End));
+        }
+      }
       State::Closed | State::Taken => {}
     }
   }
@@ -313,6 +371,13 @@ impl ServerEngine for Engine {
         Ok(())
       }
       State::Provide(provide) => {
+        if std::mem::take(&mut self.upgrade) {
+          if head.status == http::StatusCode::SWITCHING_PROTOCOLS {
+            self.switch(head, end, out);
+            return Ok(());
+          }
+          out.events.push((id, Event::End));
+        }
         self.provide(provide, head, end, out);
         Ok(())
       }
@@ -329,6 +394,16 @@ impl ServerEngine for Engine {
     }
     match self.state {
       State::SendBody(_) => self.write_body(&data, end, out),
+      State::Upgraded => {
+        if !data.is_empty() {
+          out.net.push(NetAction::Send(data.clone()));
+        }
+        if end {
+          self.current = None;
+          self.shut(None, out);
+        }
+        data.len()
+      }
       _ => 0,
     }
   }

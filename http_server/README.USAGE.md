@@ -14,6 +14,7 @@ How to serve HTTP/1.1, HTTP/2 and HTTP/3 with fibre_http_server, from a first ha
   * [Whole bodies](#whole-bodies)
   * [Streamed bodies](#streamed-bodies)
 * [Routing by Host and Answering 421](#routing-by-host-and-answering-421)
+* [Upgrading an HTTP/1.1 Connection](#upgrading-an-http11-connection)
 * [Configuring TLS](#configuring-tls)
   * [Certificates that change while serving](#certificates-that-change-while-serving)
 * [Tuning Connections](#tuning-connections)
@@ -191,6 +192,28 @@ The rest of the connection is there too:
 let c = req.conn();
 println!("{} via {:?}, sni {:?}, certificate {:?}", c.peer(), c.version(), c.server_name(), c.cert_names());
 ```
+
+## Upgrading an HTTP/1.1 Connection
+
+An HTTP/1.1 request with `Upgrade` and `Connection: upgrade`, such as a WebSocket handshake, can be answered 101 with a streamed body. After the 101 the request body carries the client's bytes and the response body carries yours, both unframed:
+
+```rust
+use http::StatusCode;
+
+async fn tunnel(mut req: Request) -> Response {
+  let (tx, body) = ResponseBody::channel(8);
+  tokio::spawn(async move {
+    while let Ok(Some(bytes)) = req.body_mut().chunk().await {
+      if tx.send(bytes).await.is_err() {
+        return;
+      }
+    }
+  });
+  Response::new(StatusCode::SWITCHING_PROTOCOLS).header("upgrade", "websocket").header("connection", "upgrade").with_body(body)
+}
+```
+
+The request body ends when the client closes its side. Ending the response body closes the connection. Any other answer to an upgrade request is an ordinary response and the connection stays HTTP. HTTP/2 and HTTP/3 have no upgrade: browsers open a WebSocket on a separate HTTP/1.1 connection.
 
 ## Configuring TLS
 
