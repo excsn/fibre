@@ -150,23 +150,41 @@ pub(crate) struct Lease {
   pub conn: Arc<Conn>,
   host: Arc<Host>,
   pub reused: bool,
+  released: bool,
 }
 
 impl Lease {
+  fn new(conn: Arc<Conn>, host: Arc<Host>, reused: bool) -> Self {
+    Self { conn, host, reused, released: false }
+  }
+
   /// Returns an HTTP/1 connection to the idle set, or drops a closed one.
-  pub(crate) fn release(self) {
-    let host = self.host.clone();
+  pub(crate) fn release(mut self) {
+    self.released = true;
     if self.conn.proto == Proto::H1 {
       if self.conn.is_closed() {
-        host.count.fetch_sub(1, Ordering::AcqRel);
+        self.host.count.fetch_sub(1, Ordering::AcqRel);
       } else {
         self.conn.mark_idle();
-        if host.idle_tx.try_send(self.conn).is_err() {
-          host.count.fetch_sub(1, Ordering::AcqRel);
+        if self.host.idle_tx.try_send(self.conn.clone()).is_err() {
+          self.host.count.fetch_sub(1, Ordering::AcqRel);
         }
       }
     }
-    host.notify.notify_all();
+    self.host.notify.notify_all();
+  }
+}
+
+/// A lease dropped without `release` was given up mid-request. Its HTTP/1 connection is not reused: it closes when this last handle goes.
+impl Drop for Lease {
+  fn drop(&mut self) {
+    if self.released {
+      return;
+    }
+    if self.conn.proto == Proto::H1 {
+      self.host.count.fetch_sub(1, Ordering::AcqRel);
+    }
+    self.host.notify.notify_all();
   }
 }
 
@@ -258,7 +276,7 @@ impl Pool {
       keep
     });
     if let Some(conn) = shared.iter().find(|c| c.proto == Proto::H3 && c.has_room()) {
-      return Found::Lease(Lease { conn: conn.clone(), host: host.clone(), reused: true });
+      return Found::Lease(Lease::new(conn.clone(), host.clone(), true));
     }
     if let Some(target) = h3 {
       let first = !shared.iter().any(|c| c.proto == Proto::H3) && !host.h3_dialing.load(Ordering::Acquire);
@@ -272,11 +290,11 @@ impl Pool {
       }
     }
     if let Some(conn) = shared.iter().find(|c| c.has_room()) {
-      return Found::Lease(Lease { conn: conn.clone(), host: host.clone(), reused: true });
+      return Found::Lease(Lease::new(conn.clone(), host.clone(), true));
     }
     while let Ok(conn) = host.idle_rx.try_recv() {
       if self.usable(&conn) {
-        return Found::Lease(Lease { conn, host: host.clone(), reused: true });
+        return Found::Lease(Lease::new(conn, host.clone(), true));
       }
       host.count.fetch_sub(1, Ordering::AcqRel);
     }
@@ -302,7 +320,7 @@ impl Pool {
         if conn.proto != Proto::H1 {
           host.shared.lock().push(conn.clone());
         }
-        Ok(Lease { conn, host: host.clone(), reused: false })
+        Ok(Lease::new(conn, host.clone(), false))
       }
       Err(e) => {
         host.count.fetch_sub(1, Ordering::AcqRel);

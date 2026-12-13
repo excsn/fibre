@@ -1128,6 +1128,22 @@ async fn a_dropped_http1_request_does_not_poison_the_pool() {
   }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_http1_request_gives_its_connection_back_to_the_host_limit() {
+  let s = h1_server(H1Mode::KeepAlive);
+  let pool = Pool::builder().max_per_host(1).build();
+  let client = AsyncClient::builder().pool(&pool).build_async().unwrap();
+  for round in 0..3 {
+    let c = client.clone();
+    let u = url(s.addr, "/stall");
+    let stalled = tokio::spawn(async move { c.get(u).send().await.map(|r| r.status()) });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stalled.abort();
+    let r = client.get(url(s.addr, "/")).timeout(Duration::from_secs(3)).send().await.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+    assert_eq!(r.text().await.unwrap(), "hello");
+  }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_wait_for_room_on_a_one_stream_http2_connection() {
   let s = h2c::server_with(Some(1));
