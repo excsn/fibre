@@ -695,6 +695,10 @@ impl Conn {
       st.engine.reset(id, &mut st.out);
       st.apply();
       st.flush_now();
+      // A leaving leader may have chosen this exchange's caller to lead next.
+      if !st.leader {
+        st.wake_any();
+      }
     }
     self.note(&guard);
     self.release(guard);
@@ -1180,5 +1184,46 @@ mod model {
   #[test]
   fn a_request_after_a_caller_dropped_mid_write_still_goes_out_pct() {
     shuttle::check_pct(dropped_async_writer, ITERATIONS, 3);
+  }
+
+  /// An async caller parks once and is then dropped and reset, as the client does with a dropped request, possibly after a leaving leader chose it to lead next. Blocking callers with no deadline must still finish.
+  fn dropped_async_follower() {
+    let (conn, pipe) = connection();
+    let srv = server(pipe.clone(), usize::MAX);
+    let blocking: Vec<_> = (0..2)
+      .map(|_| {
+        let conn = conn.clone();
+        thread::spawn(move || exchange_sync(&conn))
+      })
+      .collect();
+    let dropper = {
+      let conn = conn.clone();
+      thread::spawn(move || {
+        let id = conn.open_sync(head()).unwrap();
+        {
+          let mut wait = std::pin::pin!(conn.next_events_async(id, None));
+          let _ = wait.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        }
+        // The client drops a parked request some time after it parked.
+        thread::yield_now();
+        conn.reset(id);
+      })
+    };
+    dropper.join().unwrap();
+    for b in blocking {
+      assert_eq!(b.join().unwrap(), ["head", "data", "end"]);
+    }
+    pipe.close();
+    srv.join().unwrap();
+  }
+
+  #[test]
+  fn a_reset_follower_passes_on_a_lead_it_was_handed_random() {
+    shuttle::check_random(dropped_async_follower, ITERATIONS);
+  }
+
+  #[test]
+  fn a_reset_follower_passes_on_a_lead_it_was_handed_pct() {
+    shuttle::check_pct(dropped_async_follower, ITERATIONS, 3);
   }
 }
