@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Level, Subscriber};
@@ -235,7 +235,7 @@ struct Inner {
   belongs: Mutex<HashMap<u64, u64>>,
   finished: Mutex<Vec<Trace>>,
   ring: usize,
-  policy: KeepPolicy,
+  policy: RwLock<KeepPolicy>,
   dropped: AtomicU64,
   listeners: Mutex<Vec<Arc<dyn Fn(&Trace) + Send + Sync>>>,
 }
@@ -284,6 +284,16 @@ impl Traces {
     self.inner.dropped.load(Ordering::Relaxed)
   }
 
+  /// The policy judging each trace as its root closes.
+  pub fn policy(&self) -> KeepPolicy {
+    self.inner.policy.read().clone()
+  }
+
+  /// Replaces the policy. Every root that closes afterwards is judged by it, including one already open.
+  pub fn set_policy(&self, policy: KeepPolicy) {
+    *self.inner.policy.write() = policy;
+  }
+
   /// Drops every finished trace. What a test calls between cases.
   pub fn clear(&self) {
     self.inner.finished.lock().clear();
@@ -318,7 +328,7 @@ pub fn with_policy(ring: usize, policy: KeepPolicy) -> (TraceLayer, Traces) {
       belongs: Mutex::new(HashMap::new()),
       finished: Mutex::new(Vec::new()),
       ring,
-      policy,
+      policy: RwLock::new(policy),
       dropped: AtomicU64::new(0),
       listeners: Mutex::new(Vec::new()),
     }),
@@ -422,7 +432,7 @@ where
       }
     }
     let trace = Trace { id: held.id, trace_id: held.trace_id, parent_ref: held.parent_ref, started_at: held.started_at, duration: held.started.elapsed(), spans: held.spans };
-    if !self.traces.inner.policy.keeps(&trace) {
+    if !self.traces.inner.policy.read().keeps(&trace) {
       self.traces.inner.dropped.fetch_add(1, Ordering::Relaxed);
       return;
     }

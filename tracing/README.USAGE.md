@@ -196,6 +196,15 @@ let not_shipped = traces.dropped();
 
 `layer()` and `with_ring` use `KeepPolicy::default()`, which keeps every trace.
 
+The policy can change after the layer is installed, for example once configuration has loaded. Every root that closes after the call is judged by the new policy, including one already open. The dropped count carries across the change:
+
+```rust
+let (layer, traces) = fibre_tracing::layer();
+// install the layer, then load configuration
+traces.set_policy(KeepPolicy { outcomes: vec!["error".to_owned()], slower_than: None, rest: 0.1 });
+assert_eq!(traces.policy().rest, 0.1);
+```
+
 ## Printing a Waterfall
 
 `depth` and `at` are on every span, so this needs no tree walk.

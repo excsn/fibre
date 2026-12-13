@@ -195,3 +195,53 @@ fn keeps_judges_a_finished_trace_by_the_same_rules() {
   assert!(!policy.keeps(&held[1]));
   assert!(KeepPolicy::default().keeps(&held[1]));
 }
+
+#[test]
+fn a_policy_set_through_the_handle_judges_every_root_that_closes_after_it() {
+  let (layer, traces) = fibre_tracing::layer();
+  let seen = listened(&traces);
+  under(layer, || {
+    tracing::info_span!("before", fibre.root = true, fibre.outcome = "ok").in_scope(|| {});
+    traces.set_policy(none_but(&["error"]));
+    tracing::info_span!("fine", fibre.root = true, fibre.outcome = "ok").in_scope(|| {});
+    tracing::info_span!("failed", fibre.root = true, fibre.outcome = "error").in_scope(|| {});
+  });
+  assert_eq!(*seen.lock(), vec!["before", "failed"]);
+  assert_eq!(ring_names(&traces), vec!["before", "failed"]);
+  assert_eq!(traces.dropped(), 1);
+}
+
+#[test]
+fn a_root_open_while_the_policy_changes_is_judged_by_the_new_policy() {
+  let (layer, traces) = fibre_tracing::layer();
+  under(layer, || {
+    tracing::info_span!("spanning", fibre.root = true, fibre.outcome = "ok").in_scope(|| {
+      traces.set_policy(none_but(&["error"]));
+    });
+  });
+  assert!(traces.is_empty());
+  assert_eq!(traces.dropped(), 1);
+}
+
+#[test]
+fn the_dropped_count_carries_across_a_policy_change() {
+  let (layer, traces) = fibre_tracing::with_policy(16, none_but(&[]));
+  under(layer, || {
+    tracing::info_span!("first", fibre.root = true).in_scope(|| {});
+    traces.set_policy(KeepPolicy::default());
+    tracing::info_span!("second", fibre.root = true).in_scope(|| {});
+    traces.set_policy(none_but(&[]));
+    tracing::info_span!("third", fibre.root = true).in_scope(|| {});
+  });
+  assert_eq!(ring_names(&traces), vec!["second"]);
+  assert_eq!(traces.dropped(), 2);
+}
+
+#[test]
+fn every_clone_of_the_handle_reads_back_the_policy_set_through_any_of_them() {
+  let (_layer, traces) = fibre_tracing::layer();
+  assert_eq!(traces.policy(), KeepPolicy::default());
+  let policy = KeepPolicy { outcomes: vec!["error".to_string()], slower_than: Some(Duration::from_millis(250)), rest: 0.1 };
+  traces.clone().set_policy(policy.clone());
+  assert_eq!(traces.policy(), policy);
+}

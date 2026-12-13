@@ -33,7 +33,7 @@ Neither constructor sets a global subscriber. The caller composes the layer and 
 
 ### `with_policy`
 
-* `pub fn with_policy(ring: usize, policy: KeepPolicy) -> (TraceLayer, Traces)`: `with_ring` with a policy judging each trace as its root closes. A dropped trace reaches no listener and does not enter the ring.
+* `pub fn with_policy(ring: usize, policy: KeepPolicy) -> (TraceLayer, Traces)`: `with_ring` with a policy judging each trace as its root closes. `Traces::set_policy` replaces it. A dropped trace reaches no listener and does not enter the ring.
 
 ### `KeepPolicy`
 
@@ -68,6 +68,8 @@ Neither constructor sets a global subscriber. The caller composes the layer and 
 * `pub fn recent(&self, n: usize) -> Vec<Trace>`: the last finished traces, newest last, at most `n` and at most what the ring holds.
 * `pub fn len(&self) -> usize` and `pub fn is_empty(&self) -> bool`: how many finished traces the ring holds.
 * `pub fn clear(&self)`: drops every finished trace. Does not affect traces in flight.
+* `pub fn policy(&self) -> KeepPolicy`: the policy judging each trace as its root closes.
+* `pub fn set_policy(&self, policy: KeepPolicy)`: replaces the policy. Every root that closes after the call is judged by it, including one opened before. `dropped` is not reset.
 * `pub fn dropped(&self) -> u64`: how many finished traces the `KeepPolicy` has dropped since the layer was made. `clear` does not reset it.
 * `pub fn on_finish(&self, f: impl Fn(&Trace) + Send + Sync + 'static)`: called with each kept trace as its root closes, before the ring. Listeners run in registration order, on the thread that closed the root, so a slow one delays that close. A listener that calls `on_finish` deadlocks.
 
