@@ -1166,6 +1166,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fibre_http_server"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fibre",
+ "fibre_http",
+ "fibre_http_core",
+ "fibre_tls",
+ "h2 0.4.20",
+ "http 1.5.0",
+ "quinn-proto",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "tokio",
+ "ureq-proto",
+]
+
+[[package]]
 name = "fibre_ioc"
 version = "0.5.4"
 dependencies = [

@@ -1,0 +1,46 @@
+[package]
+name = "fibre_http_server"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+authors = ["Excerion Sun <dev@excsn.com>"]
+
+description = "HTTP/1.1, HTTP/2 and HTTP/3 server on sans-I/O engines, with post-quantum TLS through fibre_tls and the connection's SNI and certificate names handed to every request."
+repository = "https://github.com/excsn/fibre"
+readme = "README.md"
+keywords = ["http", "server", "http2", "http3", "quic"]
+categories = ["network-programming", "web-programming::http-server", "asynchronous"]
+
+include = [
+  "/src/**/*.rs",
+  "/Cargo.toml",
+  "/LICENSE",
+  "/README.md",
+  "/README.USAGE.md",
+  "/API_REFERENCE.md",
+]
+
+[features]
+default = ["http1", "http2"]
+http1 = ["dep:ureq-proto"]
+http2 = ["dep:h2", "fibre_http_core/http2"]
+http3 = ["dep:quinn-proto", "fibre_http_core/http3"]
+
+[dependencies]
+bytes = "1.12.1"
+fibre = { version = "0.7.0", path = "../channels" }
+fibre_http_core = { version = "0.1.0", path = "../http_core", features = ["rustls"] }
+fibre_tls = { version = "0.1.0", path = "../tls" }
+http = "1.5.0"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "sync", "time"] }
+
+h2 = { version = "0.4.20", optional = true }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"], optional = true }
+ureq-proto = { version = "0.7.1", default-features = false, features = ["server"], optional = true }
+
+[dev-dependencies]
+fibre_http = { version = "0.6.2", path = "../http", features = ["http3"] }
+rcgen = "0.14.10"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
