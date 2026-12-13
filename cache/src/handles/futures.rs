@@ -12,6 +12,7 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use crate::store::DeferredRead;
+use std::task::Poll;
 use std::time::Duration;
 
 use ahash::{HashMap, HashMapExt};
@@ -291,9 +292,7 @@ where
         Some(false) => {}
         None => return false,
       }
-      // Yield control back to the Tokio runtime. This is the async equivalent
-      // of `thread::yield_now()`, preventing the executor from being starved.
-      tokio::task::yield_now().await;
+      yield_now().await;
     }
   }
 
@@ -370,9 +369,7 @@ where
         return result;
       }
 
-      // Yield control back to the Tokio runtime. This is the async equivalent
-      // of `thread::yield_now()`, preventing the executor from being starved.
-      tokio::task::yield_now().await;
+      yield_now().await;
     }
   }
 
@@ -958,4 +955,19 @@ where
 
     (&*future).await
   }
+}
+
+/// Returns `Pending` once after waking its own task, so the executor runs other tasks first.
+/// Works on any executor, unlike `tokio::task::yield_now`.
+async fn yield_now() {
+  let mut yielded = false;
+  std::future::poll_fn(|cx| {
+    if yielded {
+      return Poll::Ready(());
+    }
+    yielded = true;
+    cx.waker().wake_by_ref();
+    Poll::Pending
+  })
+  .await
 }

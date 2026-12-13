@@ -427,4 +427,4 @@ Errors that can occur when building a cache via `CacheBuilder`. Path: `fibre_cac
 
 * `ZeroCapacity`: The cache was configured with a capacity of zero, which is not allowed.
 * `ZeroShards`: Returned only when a snapshot holds zero shards. `.shards(0)` gives one shard.
-* `SpawnerRequired`: An `async_loader` was provided, but no `TaskSpawner` was configured and the `tokio` feature is not enabled. The crate currently needs the `tokio` feature to compile.
+* `SpawnerRequired`: An `async_loader` was provided, but no `TaskSpawner` was configured and the `tokio` feature is not enabled.

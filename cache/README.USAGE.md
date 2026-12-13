@@ -777,7 +777,7 @@ The only place where errors can occur in the public API is during the constructi
 
 *   `ZeroCapacity`: Returned if a bounded cache is configured with a capacity of zero.
 *   `ZeroShards`: Returned only when a snapshot holds zero shards. `.shards(0)` gives one shard.
-*   `SpawnerRequired`: Declared for an `async_loader` with no `TaskSpawner` and no `tokio` feature. The crate currently needs the `tokio` feature to compile, so this variant is not returned today.
+*   `SpawnerRequired`: An `async_loader` with no `TaskSpawner` and no `tokio` feature. Give the builder a spawner or enable `tokio`.
 
 ```rust
 use fibre_cache::{BuildError, CacheBuilder};
