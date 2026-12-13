@@ -2,103 +2,24 @@
 //!
 //! `h2` reads and writes two byte buffers instead of a socket and is polled with one flag waker per exchange, so only exchanges `h2` woke are polled again.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use ::h2::client::{Builder, Connection, ResponseFuture, SendRequest};
 use ::h2::{Ping, PingPong, Reason, RecvStream, SendStream};
 use bytes::Bytes;
+use fibre_http_core::h2::{Flag, MemIo};
 use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
 use http::{Method, Version};
-use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::Error;
 use crate::engine::{self, Capacity, ConnEvent, Event, ExchangeId, Input, NetAction, OpenError, Output, RequestHead, ResponseHead};
 
 const MAX_ROUNDS: usize = 64;
-
-#[derive(Default)]
-struct Bufs {
-  inbound: VecDeque<u8>,
-  outbound: Vec<u8>,
-  eof: bool,
-  read_waker: Option<Waker>,
-}
-
-#[derive(Clone, Default)]
-struct MemIo(Arc<Mutex<Bufs>>);
-
-impl AsyncRead for MemIo {
-  fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-    let mut b = self.0.lock();
-    if b.inbound.is_empty() {
-      if b.eof {
-        return Poll::Ready(Ok(()));
-      }
-      b.read_waker = Some(cx.waker().clone());
-      return Poll::Pending;
-    }
-    let n = buf.remaining().min(b.inbound.len());
-    let (front, back) = b.inbound.as_slices();
-    let from_front = n.min(front.len());
-    buf.put_slice(&front[..from_front]);
-    buf.put_slice(&back[..n - from_front]);
-    b.inbound.drain(..n);
-    Poll::Ready(Ok(()))
-  }
-}
-
-impl AsyncWrite for MemIo {
-  fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-    self.0.lock().outbound.extend_from_slice(data);
-    Poll::Ready(Ok(data.len()))
-  }
-
-  fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-
-  fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    Poll::Ready(Ok(()))
-  }
-}
-
-struct Flag(AtomicBool);
-
-impl Flag {
-  fn raised() -> Arc<Self> {
-    Arc::new(Flag(AtomicBool::new(true)))
-  }
-
-  fn raise(&self) {
-    self.0.store(true, Ordering::Release);
-  }
-
-  fn is_raised(&self) -> bool {
-    self.0.load(Ordering::Acquire)
-  }
-
-  fn take(&self) -> bool {
-    self.0.swap(false, Ordering::AcqRel)
-  }
-}
-
-impl Wake for Flag {
-  fn wake(self: Arc<Self>) {
-    self.raise();
-  }
-
-  fn wake_by_ref(self: &Arc<Self>) {
-    self.raise();
-  }
-}
 
 struct Exchange {
   flag: Arc<Flag>,
@@ -181,7 +102,7 @@ impl Engine {
         self.poll_exchange(id, out);
         progressed = true;
       }
-      let bytes = std::mem::take(&mut self.io.0.lock().outbound);
+      let bytes = self.io.take_output();
       if !bytes.is_empty() {
         out.net.push(NetAction::Send(Bytes::from(bytes)));
         progressed = true;
@@ -477,29 +398,15 @@ impl engine::Engine for Engine {
     let Input::Stream(input) = input else { return };
     if !input.is_empty() {
       self.last_read = Instant::now();
-      let waker = {
-        let mut b = self.io.0.lock();
-        b.inbound.extend(input.iter());
-        b.read_waker.take()
-      };
+      self.io.push(input);
       input.clear();
-      if let Some(w) = waker {
-        w.wake();
-      }
       self.conn_flag.raise();
     }
     self.drive(out);
   }
 
   fn on_eof(&mut self, out: &mut Output) {
-    let waker = {
-      let mut b = self.io.0.lock();
-      b.eof = true;
-      b.read_waker.take()
-    };
-    if let Some(w) = waker {
-      w.wake();
-    }
+    self.io.set_eof();
     self.conn_flag.raise();
     self.drive(out);
     if !self.closed {

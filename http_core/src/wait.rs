@@ -12,19 +12,18 @@ use tokio::io::Interest as TokioInterest;
 use tokio::io::unix::AsyncFd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Interest {
+pub struct Interest {
   pub read: bool,
   pub write: bool,
 }
 
-#[cfg_attr(not(feature = "rustls"), allow(dead_code))]
 impl Interest {
   pub const READ: Interest = Interest { read: true, write: false };
   pub const WRITE: Interest = Interest { read: false, write: true };
 }
 
 /// Waits until the socket is ready or the deadline passes. Returns `false` at the deadline.
-pub(crate) fn block(fd: RawFd, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
+pub fn block(fd: RawFd, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
   let mut events = 0;
   if interest.read {
     events |= libc::POLLIN;
@@ -60,14 +59,14 @@ pub(crate) fn block(fd: RawFd, interest: Interest, deadline: Option<Instant>) ->
 
 /// What a connection waits on: its socket, or under shuttle a model pipe.
 #[derive(Clone)]
-pub(crate) enum Waitable {
+pub enum Waitable {
   Fd(RawFd),
   #[cfg(shuttle)]
   Model(Arc<crate::io::model::Pipe>),
 }
 
 /// [`block`] for a [`Waitable`].
-pub(crate) fn block_on(w: &Waitable, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
+pub fn block_on(w: &Waitable, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
   match w {
     Waitable::Fd(fd) => block(*fd, interest, deadline),
     #[cfg(shuttle)]
@@ -89,7 +88,7 @@ impl AsRawFd for Fd {
 
 /// The socket's registration with a tokio runtime.
 #[derive(Default)]
-pub(crate) struct Registration(Mutex<Option<Arc<AsyncFd<Fd>>>>);
+pub struct Registration(Mutex<Option<Arc<AsyncFd<Fd>>>>);
 
 impl Registration {
   fn get(&self, fd: RawFd) -> io::Result<Arc<AsyncFd<Fd>>> {
@@ -104,12 +103,12 @@ impl Registration {
     Ok(afd)
   }
 
-  pub(crate) fn forget(&self) {
+  pub fn forget(&self) {
     self.0.lock().take();
   }
 
   /// [`Registration::wait`] for a [`Waitable`].
-  pub(crate) async fn wait_on(&self, w: &Waitable, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
+  pub async fn wait_on(&self, w: &Waitable, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
     match w {
       Waitable::Fd(fd) => self.wait(*fd, interest, deadline).await,
       #[cfg(shuttle)]
@@ -121,7 +120,7 @@ impl Registration {
   }
 
   /// Waits until the socket is ready or the deadline passes. Returns `false` at the deadline.
-  pub(crate) async fn wait(&self, fd: RawFd, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
+  pub async fn wait(&self, fd: RawFd, interest: Interest, deadline: Option<Instant>) -> io::Result<bool> {
     let wanted = match (interest.read, interest.write) {
       (true, true) => TokioInterest::READABLE | TokioInterest::WRITABLE,
       (false, true) => TokioInterest::WRITABLE,

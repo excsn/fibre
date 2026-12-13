@@ -90,7 +90,7 @@ fn transport(dialer: &Dialer, key: &Key, sock: TcpStream) -> Result<Io, Error> {
     let config = dialer.tls.clone().ok_or_else(|| Error::Tls("no TLS configuration".into()))?;
     let name = rustls::pki_types::ServerName::try_from(key.host.clone()).map_err(|e| Error::Tls(e.to_string()))?;
     let tls = rustls::ClientConnection::new(config, name).map_err(|e| Error::Tls(e.to_string()))?;
-    Ok(Io::Tls(Box::new((sock, tls))))
+    Ok(Io::Tls(Box::new((sock, tls.into()))))
   }
   #[cfg(not(feature = "rustls"))]
   {

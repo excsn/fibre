@@ -9,6 +9,7 @@ members = [
   "channels/verify/stress",
   "cache",
   "http",
+  "http_core",
   "ioc",
   "logging",
   "tls",

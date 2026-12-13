@@ -4,13 +4,12 @@
 
 use std::time::Instant;
 
-use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Method, StatusCode, Uri, Version};
+use bytes::Bytes;
+use http::HeaderMap;
 
 use crate::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ExchangeId(pub u64);
+pub use fibre_http_core::engine::{ExchangeId, Input, NetAction, RequestHead, ResponseHead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -21,21 +20,6 @@ pub enum Capacity {
   Shared { open: usize, max: usize },
 }
 
-#[derive(Debug, Clone)]
-pub struct RequestHead {
-  pub method: Method,
-  pub uri: Uri,
-  pub version: Version,
-  pub headers: HeaderMap,
-}
-
-#[derive(Debug, Clone)]
-pub struct ResponseHead {
-  pub status: StatusCode,
-  pub version: Version,
-  pub headers: HeaderMap,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OpenError {
@@ -44,17 +28,6 @@ pub enum OpenError {
   /// The peer is going away. Open the exchange on another connection.
   GoingAway,
   Closed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum NetAction {
-  /// Bytes for a stream transport.
-  Send(Bytes),
-  /// One datagram for a datagram transport, sent as it is.
-  Datagram(Bytes),
-  Flush,
-  Close,
 }
 
 #[derive(Debug, Clone)]
@@ -78,28 +51,8 @@ pub enum ConnEvent {
   Closed(Option<Error>),
 }
 
-/// What a transport delivered.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Input<'a> {
-  /// Bytes read from a stream transport, such as TCP or TLS. The engine takes what it can and leaves a partial frame there for the next call. Empty after `consumed`, so output the engine deferred goes out.
-  Stream(&'a mut BytesMut),
-  /// One datagram, as received.
-  Datagram(BytesMut),
-}
-
-#[derive(Debug, Default)]
-pub struct Output {
-  pub net: Vec<NetAction>,
-  pub events: Vec<(ExchangeId, Event)>,
-  pub conn: Vec<ConnEvent>,
-}
-
-impl Output {
-  pub fn is_empty(&self) -> bool {
-    self.net.is_empty() && self.events.is_empty() && self.conn.is_empty()
-  }
-}
+/// What one engine call produced.
+pub type Output = fibre_http_core::engine::Output<Event, ConnEvent>;
 
 pub trait Engine {
   fn capacity(&self) -> Capacity;

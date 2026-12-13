@@ -1,6 +1,6 @@
 //! QPACK field sections with the static table only.
 //!
-//! The client advertises a dynamic table capacity of 0, so a field section from the server may only use the static table and literals (RFC 9204 section 3.2.3). Requests are encoded the same way.
+//! An endpoint that advertises a dynamic table capacity of 0 gets field sections that use only the static table and literals (RFC 9204 section 3.2.3), and it encodes its own the same way.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use super::tables::{HUFFMAN, STATIC};
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DecodeError(pub &'static str);
+pub struct DecodeError(pub &'static str);
 
 struct Index {
   exact: HashMap<(&'static str, &'static str), usize>,
@@ -29,12 +29,12 @@ fn index() -> &'static Index {
 }
 
 /// Starts a field section: Required Insert Count 0 and Delta Base 0.
-pub(crate) fn begin(out: &mut Vec<u8>) {
+pub fn begin(out: &mut Vec<u8>) {
   out.extend_from_slice(&[0x00, 0x00]);
 }
 
 /// Appends one field line. `name` is lowercase.
-pub(crate) fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
+pub fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
   let idx = index();
   if let Ok(v) = std::str::from_utf8(value) {
     if let Some(&i) = idx.exact.get(&(name, v)) {
@@ -58,7 +58,7 @@ pub(crate) fn field(out: &mut Vec<u8>, name: &str, value: &[u8]) {
 }
 
 /// Decodes a field section into name and value pairs.
-pub(crate) fn decode(mut b: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DecodeError> {
+pub fn decode(mut b: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, DecodeError> {
   let short = DecodeError("short field section");
   let dynamic = DecodeError("dynamic table reference with no dynamic table");
   if get_int(&mut b, 8).ok_or(short)? != 0 {

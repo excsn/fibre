@@ -1118,6 +1118,7 @@ dependencies = [
  "bytes",
  "cookie_store",
  "fibre",
+ "fibre_http_core",
  "fibre_tls",
  "flate2",
  "futures-core",
@@ -1148,6 +1149,20 @@ dependencies = [
  "ureq-proto",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "fibre_http_core"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http 1.5.0",
+ "libc",
+ "native-tls",
+ "parking_lot 0.13.0",
+ "rustls",
+ "shuttle",
+ "tokio",
 ]
 
 [[package]]

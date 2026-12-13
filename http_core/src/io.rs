@@ -9,7 +9,7 @@ use bytes::BytesMut;
 use crate::wait::Interest;
 
 /// The writing side of a connection's socket.
-pub(crate) enum Writer {
+pub enum Writer {
   Tcp(TcpStream),
   /// Each `write` sends one datagram.
   Udp(UdpSocket),
@@ -18,7 +18,7 @@ pub(crate) enum Writer {
 }
 
 impl Writer {
-  pub(crate) fn write(&self, buf: &[u8]) -> io::Result<usize> {
+  pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
     match self {
       Writer::Tcp(s) => (&*s).write(buf),
       Writer::Udp(s) => s.send(buf),
@@ -31,13 +31,13 @@ impl Writer {
   }
 }
 
-pub(crate) enum Io {
+pub enum Io {
   Plain(TcpStream),
   /// A UDP socket connected to its peer. QUIC's TLS runs inside the engine.
-  #[cfg_attr(not(feature = "http3"), allow(dead_code))]
   Udp(UdpSocket),
   #[cfg(feature = "rustls")]
-  Tls(Box<(TcpStream, rustls::ClientConnection)>),
+  /// A client or a server side of TLS over TCP.
+  Tls(Box<(TcpStream, rustls::Connection)>),
   #[cfg(feature = "native-tls")]
   Native(Box<native::NativeIo>),
   #[cfg(shuttle)]
@@ -45,7 +45,7 @@ pub(crate) enum Io {
 }
 
 impl Io {
-  pub(crate) fn fd(&self) -> RawFd {
+  pub fn fd(&self) -> RawFd {
     match self {
       Io::Plain(s) => s.as_raw_fd(),
       Io::Udp(s) => s.as_raw_fd(),
@@ -58,7 +58,7 @@ impl Io {
     }
   }
 
-  pub(crate) fn waitable(&self) -> crate::wait::Waitable {
+  pub fn waitable(&self) -> crate::wait::Waitable {
     match self {
       #[cfg(shuttle)]
       Io::Model(pipe) => crate::wait::Waitable::Model(pipe.clone()),
@@ -67,12 +67,12 @@ impl Io {
   }
 
   /// Whether reads and writes are datagrams, with no end of stream.
-  pub(crate) fn is_datagram(&self) -> bool {
+  pub fn is_datagram(&self) -> bool {
     matches!(self, Io::Udp(_))
   }
 
   /// Reads plaintext. `Ok(0)` is the end of the stream, except on a datagram transport, where each read is one datagram.
-  pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+  pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
     match self {
       Io::Plain(s) => s.read(buf),
       Io::Udp(s) => s.recv(buf),
@@ -103,7 +103,7 @@ impl Io {
   }
 
   /// Moves `pending` plaintext into `wire` as bytes ready for the socket: itself, or ciphertext under TLS.
-  pub(crate) fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+  pub fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
     match self {
       Io::Plain(_) | Io::Udp(_) => {
         wire.extend_from_slice(pending);
@@ -147,7 +147,7 @@ impl Io {
   }
 
   /// A second handle on the socket, for writing while the connection lock is released.
-  pub(crate) fn writer(&self) -> io::Result<Writer> {
+  pub fn writer(&self) -> io::Result<Writer> {
     match self {
       Io::Plain(s) => Ok(Writer::Tcp(s.try_clone()?)),
       Io::Udp(s) => Ok(Writer::Udp(s.try_clone()?)),
@@ -161,7 +161,7 @@ impl Io {
   }
 
   /// Moves the TLS handshake on. Returns what to wait for, or `None` once it is done.
-  pub(crate) fn handshake(&mut self) -> io::Result<Option<Interest>> {
+  pub fn handshake(&mut self) -> io::Result<Option<Interest>> {
     match self {
       Io::Plain(_) | Io::Udp(_) => Ok(None),
       #[cfg(feature = "rustls")]
@@ -195,7 +195,7 @@ impl Io {
     }
   }
 
-  pub(crate) fn alpn(&self) -> Option<Vec<u8>> {
+  pub fn alpn(&self) -> Option<Vec<u8>> {
     match self {
       Io::Plain(_) | Io::Udp(_) => None,
       #[cfg(feature = "rustls")]
@@ -207,8 +207,20 @@ impl Io {
     }
   }
 
+  /// The server name the client sent (SNI), on the server side of TLS once the handshake has read it.
+  pub fn server_name(&self) -> Option<&str> {
+    match self {
+      #[cfg(feature = "rustls")]
+      Io::Tls(t) => match &t.1 {
+        rustls::Connection::Server(s) => s.server_name(),
+        rustls::Connection::Client(_) => None,
+      },
+      _ => None,
+    }
+  }
+
   /// Whether a non-blocking peek on an idle connection finds it closed or holding bytes nobody asked for.
-  pub(crate) fn idle_unusable(&self) -> bool {
+  pub fn idle_unusable(&self) -> bool {
     if self.is_datagram() {
       return false;
     }
@@ -219,7 +231,7 @@ impl Io {
 }
 
 #[cfg(feature = "native-tls")]
-pub(crate) mod native {
+pub mod native {
   //! native-tls owns the stream it encrypts, so it gets two byte buffers and this moves ciphertext between them and the socket.
 
   use std::collections::VecDeque;
@@ -232,7 +244,7 @@ pub(crate) mod native {
   use crate::wait::Interest;
 
   #[derive(Default)]
-  pub(crate) struct Mem {
+  pub struct Mem {
     inbound: VecDeque<u8>,
     outbound: Vec<u8>,
     eof: bool,
@@ -269,8 +281,8 @@ pub(crate) mod native {
     Failed,
   }
 
-  pub(crate) struct NativeIo {
-    pub(crate) sock: TcpStream,
+  pub struct NativeIo {
+    pub sock: TcpStream,
     state: State,
   }
 
@@ -311,11 +323,11 @@ pub(crate) mod native {
   }
 
   impl NativeIo {
-    pub(crate) fn new(sock: TcpStream, connector: TlsConnector, host: String) -> Self {
+    pub fn new(sock: TcpStream, connector: TlsConnector, host: String) -> Self {
       Self { sock, state: State::Start(connector, host) }
     }
 
-    pub(crate) fn handshake(&mut self) -> io::Result<Option<Interest>> {
+    pub fn handshake(&mut self) -> io::Result<Option<Interest>> {
       loop {
         self.state = match std::mem::replace(&mut self.state, State::Failed) {
           State::Start(connector, host) => match connector.connect(&host, Mem::default()) {
@@ -348,7 +360,7 @@ pub(crate) mod native {
       }
     }
 
-    pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
       let State::Ready(tls) = &mut self.state else { return Err(io::ErrorKind::NotConnected.into()) };
       loop {
         match tls.read(buf) {
@@ -368,7 +380,7 @@ pub(crate) mod native {
       }
     }
 
-    pub(crate) fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+    pub fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
       let State::Ready(tls) = &mut self.state else { return Err(io::ErrorKind::NotConnected.into()) };
       if !pending.is_empty() {
         tls.write_all(pending)?;
@@ -379,7 +391,7 @@ pub(crate) mod native {
       Ok(())
     }
 
-    pub(crate) fn alpn(&self) -> Option<Vec<u8>> {
+    pub fn alpn(&self) -> Option<Vec<u8>> {
       match &self.state {
         State::Ready(tls) => tls.negotiated_alpn().ok().flatten(),
         _ => None,
@@ -390,7 +402,7 @@ pub(crate) mod native {
 
 /// An in-memory connection for the shuttle models: the client side is an `Io`, the server side is driven by the model.
 #[cfg(shuttle)]
-pub(crate) mod model {
+pub mod model {
   use std::collections::VecDeque;
   use std::io;
   use std::task::Poll;
@@ -409,7 +421,7 @@ pub(crate) mod model {
   }
 
   #[derive(Default)]
-  pub(crate) struct Pipe {
+  pub struct Pipe {
     state: Mutex<State>,
   }
 
@@ -420,7 +432,7 @@ pub(crate) mod model {
   }
 
   impl Pipe {
-    pub(crate) fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+    pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
       let mut st = self.state.lock();
       if st.to_client.is_empty() {
         return if st.eof { Ok(0) } else { Err(io::ErrorKind::WouldBlock.into()) };
@@ -432,7 +444,7 @@ pub(crate) mod model {
       Ok(n)
     }
 
-    pub(crate) fn send(&self, data: &[u8]) {
+    pub fn send(&self, data: &[u8]) {
       let mut st = self.state.lock();
       st.to_server.extend_from_slice(data);
       wake(&mut st.server_waiters);
@@ -442,7 +454,7 @@ pub(crate) mod model {
       interest.write || !st.to_client.is_empty() || st.eof
     }
 
-    pub(crate) fn block(&self, interest: Interest) {
+    pub fn block(&self, interest: Interest) {
       loop {
         {
           let mut st = self.state.lock();
@@ -455,7 +467,7 @@ pub(crate) mod model {
       }
     }
 
-    pub(crate) async fn wait_async(&self, interest: Interest) {
+    pub async fn wait_async(&self, interest: Interest) {
       std::future::poll_fn(|cx| {
         let mut st = self.state.lock();
         if Self::ready(&st, interest) {
@@ -468,7 +480,7 @@ pub(crate) mod model {
     }
 
     /// Server side: waits for request bytes and takes them all. Empty once the client side is closed.
-    pub(crate) fn take_requests(&self) -> Vec<u8> {
+    pub fn take_requests(&self) -> Vec<u8> {
       loop {
         {
           let mut st = self.state.lock();
@@ -482,14 +494,14 @@ pub(crate) mod model {
     }
 
     /// Server side: delivers response bytes to the client.
-    pub(crate) fn respond(&self, data: &[u8]) {
+    pub fn respond(&self, data: &[u8]) {
       let mut st = self.state.lock();
       st.to_client.extend(data);
       wake(&mut st.client_waiters);
     }
 
     /// Ends both directions.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
       let mut st = self.state.lock();
       st.eof = true;
       wake(&mut st.client_waiters);

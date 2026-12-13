@@ -2,15 +2,13 @@
 //!
 //! Datagrams go in through `on_input` and come out as `NetAction::Datagram`. Every call ends by taking whatever quinn-proto has to send, so no output waits for a later call.
 
-mod qpack;
-mod tables;
-
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
+use fibre_http_core::h3::{FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, H3_NO_ERROR, H3_REQUEST_CANCELLED, H3_REQUEST_REJECTED, NOT_ON_A_REQUEST, STREAM_CONTROL, get_varint, put_varint, qpack};
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TE, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use quinn_proto::{ConnectionError, ConnectionHandle, Dir, Endpoint, EndpointConfig, Event as QuicEvent, ReadError, StreamEvent, StreamId, VarInt, WriteError};
@@ -18,17 +16,6 @@ use quinn_proto::{ConnectionError, ConnectionHandle, Dir, Endpoint, EndpointConf
 use crate::Error;
 use crate::engine::{self, Capacity, ConnEvent, Event, ExchangeId, Input, NetAction, OpenError, Output, RequestHead, ResponseHead};
 
-const FRAME_DATA: u64 = 0x00;
-const FRAME_HEADERS: u64 = 0x01;
-const FRAME_SETTINGS: u64 = 0x04;
-const FRAME_GOAWAY: u64 = 0x07;
-const STREAM_CONTROL: u64 = 0x00;
-/// RFC 9114 section 8.1.
-const H3_NO_ERROR: u32 = 0x100;
-const H3_REQUEST_REJECTED: u32 = 0x10b;
-const H3_REQUEST_CANCELLED: u32 = 0x10c;
-/// Frame types RFC 9114 section 7.2.8 reserves from HTTP/2, plus the control-stream frames. None may appear on a request stream.
-const NOT_ON_A_REQUEST: [u64; 8] = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09];
 /// Response bytes read from a stream and not yet consumed by the caller. Past this the stream is not read, so QUIC flow control holds the server back.
 const RECV_WINDOW: usize = 1024 * 1024;
 /// The most of one `send_body` call taken at once.
@@ -185,11 +172,7 @@ impl Engine {
 
   fn open_control(&mut self) {
     let Some(stream) = self.conn.streams().open(Dir::Uni) else { return };
-    let mut frames = Vec::with_capacity(3);
-    put_varint(&mut frames, STREAM_CONTROL);
-    put_varint(&mut frames, FRAME_SETTINGS);
-    put_varint(&mut frames, 0);
-    self.control = Some((stream, BytesMut::from(&frames[..])));
+    self.control = Some((stream, BytesMut::from(&fibre_http_core::h3::control_stream_preface()[..])));
     self.write_control();
   }
 
@@ -499,32 +482,6 @@ fn request_frame(head: &RequestHead) -> Vec<u8> {
   frame
 }
 
-fn get_varint(b: &mut &[u8]) -> Option<u64> {
-  let first = *b.first()?;
-  let len = 1usize << (first >> 6);
-  if b.len() < len {
-    return None;
-  }
-  let mut v = (first & 0x3f) as u64;
-  for &byte in &b[1..len] {
-    v = (v << 8) | byte as u64;
-  }
-  *b = &b[len..];
-  Some(v)
-}
-
-fn put_varint(out: &mut Vec<u8>, v: u64) {
-  if v < 1 << 6 {
-    out.push(v as u8);
-  } else if v < 1 << 14 {
-    out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes());
-  } else if v < 1 << 30 {
-    out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes());
-  } else {
-    out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes());
-  }
-}
-
 impl engine::Engine for Engine {
   fn capacity(&self) -> Capacity {
     let open = self.exchanges.len();
@@ -661,15 +618,6 @@ impl engine::Engine for Engine {
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn varints_round_trip_at_every_length() {
-    for v in [0u64, 63, 64, 16383, 16384, (1 << 30) - 1, 1 << 30, (1 << 62) - 1] {
-      let mut out = Vec::new();
-      put_varint(&mut out, v);
-      assert_eq!(get_varint(&mut &out[..]), Some(v));
-    }
-  }
 
   #[test]
   fn a_request_frame_carries_the_pseudo_headers_and_drops_connection_headers() {

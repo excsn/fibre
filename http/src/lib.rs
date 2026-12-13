@@ -16,13 +16,11 @@ pub mod h1;
 pub mod h2;
 #[cfg(feature = "http3")]
 pub mod h3;
-mod io;
-mod notify;
 mod pool;
 mod proxy;
 mod response;
-mod sync;
-mod wait;
+
+use fibre_http_core::{io, notify, sync, wait};
 
 pub use body::{AsyncBody, SyncBody};
 pub use client::{Async, AsyncClient, Blocking, ClientBuilder, RequestBuilder, SyncClient};
