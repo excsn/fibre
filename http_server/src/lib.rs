@@ -17,4 +17,4 @@ mod tls;
 pub use fibre_http_core::Error;
 pub use request::{BodySender, ConnInfo, Handler, Request, RequestBody, Response, ResponseBody};
 pub use server::{Server, ServerBuilder};
-pub use tls::{CertResolver, Identity, TlsConfig};
+pub use tls::{CertResolver, HandshakeFailure, Identity, TlsConfig};

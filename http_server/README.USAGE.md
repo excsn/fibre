@@ -17,6 +17,7 @@ How to serve HTTP/1.1, HTTP/2 and HTTP/3 with fibre_http_server, from a first ha
 * [Upgrading an HTTP/1.1 Connection](#upgrading-an-http11-connection)
 * [Configuring TLS](#configuring-tls)
   * [Certificates that change while serving](#certificates-that-change-while-serving)
+  * [Counting failed handshakes](#counting-failed-handshakes)
 * [Tuning Connections](#tuning-connections)
 * [Serving a Connection You Accepted](#serving-a-connection-you-accepted)
 * [Shutting Down Gracefully](#shutting-down-gracefully)
@@ -256,6 +257,24 @@ let tls = TlsConfig::from_resolver(current.clone());
 ```
 
 `ConnInfo::cert_names` holds the names of the certificate the handshake presented, so a later change does not alter what a connection already open reports.
+
+### Counting failed handshakes
+
+A handshake that fails or times out never reaches the handler. `on_handshake_failure` is called once for each, over TCP and QUIC, with the client's address and the name it asked for:
+
+```rust
+use fibre_http_server::{HandshakeFailure, Server};
+
+let server = Server::builder()
+  .tls(tls)
+  .on_handshake_failure(|f: &HandshakeFailure| {
+    let kind = if f.timed_out { "timeout" } else { "failure" };
+    eprintln!("handshake {kind} from {} for {:?}", f.peer, f.server_name);
+  })
+  .build(handler)?;
+```
+
+It runs on the connection's task, so keep it short.
 
 ## Tuning Connections
 

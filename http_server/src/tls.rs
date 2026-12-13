@@ -1,6 +1,7 @@
 //! Certificates and the TLS configuration a server builds from them, on fibre_tls's post-quantum provider.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use rustls::crypto::CryptoProvider;
@@ -10,6 +11,22 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
 use crate::Error;
+
+/// A TLS handshake that did not complete, as reported to [`ServerBuilder::on_handshake_failure`](crate::ServerBuilder::on_handshake_failure).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct HandshakeFailure {
+  /// The client's address. For a connection given to `serve_connection`, the `peer` it was given.
+  pub peer: SocketAddr,
+  /// The name the client asked for (SNI). `None` when it sent none or its ClientHello never arrived.
+  pub server_name: Option<String>,
+  /// The handshake outlasted the handshake timeout (for QUIC, the idle timeout).
+  pub timed_out: bool,
+  /// The connection was QUIC, for HTTP/3.
+  pub quic: bool,
+}
+
+pub(crate) type HandshakeObserver = Arc<dyn Fn(&HandshakeFailure) + Send + Sync>;
 
 /// A certificate chain, its private key and the DNS names the leaf certificate covers.
 #[derive(Clone)]
@@ -168,14 +185,25 @@ impl QuicTls {
   }
 }
 
-/// The identity one connection presented, set during its handshake. A handshake that reads a second ClientHello after a HelloRetryRequest resolves again. The later answer is the one presented.
+/// The name one connection asked for and the identity it was presented, set during its handshake. A handshake that reads a second ClientHello after a HelloRetryRequest resolves again. The later answer is the one presented.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Presented(Arc<Mutex<Option<Identity>>>);
+pub(crate) struct Presented(Arc<Mutex<PresentedState>>);
+
+#[derive(Debug, Default)]
+struct PresentedState {
+  server_name: Option<String>,
+  identity: Option<Identity>,
+}
 
 impl Presented {
   /// The certificate names of the identity presented. Empty before the handshake picked one.
   pub(crate) fn names(&self) -> Arc<[String]> {
-    self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| i.names.clone()).unwrap_or_else(|| Arc::from(Vec::new()))
+    self.0.lock().unwrap_or_else(|e| e.into_inner()).identity.as_ref().map(|i| i.names.clone()).unwrap_or_else(|| Arc::from(Vec::new()))
+  }
+
+  /// The name the ClientHello asked for. Kept when no certificate was found for it.
+  pub(crate) fn server_name(&self) -> Option<String> {
+    self.0.lock().unwrap_or_else(|e| e.into_inner()).server_name.clone()
   }
 
   /// A copy of `base` whose resolver records into a new `Presented`.
@@ -200,10 +228,13 @@ impl fmt::Debug for Presenting {
 
 impl ResolvesServerCert for Presenting {
   fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-    let identity = self.tls.select(hello.server_name())?;
-    let key = identity.key.clone();
-    *self.presented.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
-    Some(key)
+    let server_name = hello.server_name().map(str::to_owned);
+    let identity = self.tls.select(server_name.as_deref());
+    let key = identity.as_ref().map(|i| i.key.clone());
+    let mut state = self.presented.0.lock().unwrap_or_else(|e| e.into_inner());
+    state.server_name = server_name;
+    state.identity = identity;
+    key
   }
 }
 

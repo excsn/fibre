@@ -21,6 +21,7 @@ An HTTP/1.1, HTTP/2 and HTTP/3 server on sans-I/O engines, with post-quantum TLS
   * [`Identity`](#identity)
   * [`TlsConfig`](#tlsconfig)
   * [`CertResolver`](#certresolver)
+  * [`HandshakeFailure`](#handshakefailure)
 * [6. Engines](#6-engines)
   * [`ServerEngine`](#serverengine)
   * [Engine types](#engine-types)
@@ -66,6 +67,7 @@ An HTTP/3 connection going away waits up to 2 s for the client to acknowledge it
 * `pub fn http2_max_concurrent_streams(self, max: u32) -> ServerBuilder`: default 256.
 * `pub fn handshake_timeout(self, timeout: Duration) -> ServerBuilder`: default 10 s.
 * `pub fn idle_timeout(self, timeout: Option<Duration>) -> ServerBuilder`: how long a TCP connection may sit with no request in progress. Default 60 s. `None` never closes it.
+* `pub fn on_handshake_failure(self, f: impl Fn(&HandshakeFailure) + Send + Sync + 'static) -> ServerBuilder`: called once for each TLS handshake that fails or times out, over TCP or QUIC, on the connection's task.
 * `pub fn build<H: Handler>(self, handler: H) -> Result<Server<H>, Error>`: `Error::Tls` when the TLS configuration cannot be built.
 
 ## 3. Requests
@@ -170,6 +172,15 @@ A certificate chain, its private key and the leaf's DNS names. `Clone`.
 `Send + Sync + 'static`.
 
 * `fn resolve(&self, server_name: Option<&str>) -> Option<Identity>`: the identity a handshake presents for the client's SNI. Called once per handshake and again for the second ClientHello after a HelloRetryRequest.
+
+### `HandshakeFailure`
+
+`#[non_exhaustive]`, `Debug + Clone`. A TLS handshake that did not complete.
+
+* `pub peer: SocketAddr`: the client's address. For `serve_connection`, the `peer` it was given.
+* `pub server_name: Option<String>`: the SNI the client sent. `None` when it sent none or its ClientHello never arrived.
+* `pub timed_out: bool`: the handshake outlasted the handshake timeout (for QUIC, the idle timeout).
+* `pub quic: bool`: the connection was QUIC.
 
 ## 6. Engines
 

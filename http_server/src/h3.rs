@@ -70,6 +70,7 @@ struct Conn {
   drained_at: Option<Instant>,
   closing: bool,
   presented: Option<crate::tls::Presented>,
+  established: bool,
 }
 
 /// Where an exchange's connection comes from.
@@ -90,6 +91,7 @@ pub struct Endpoint {
   shutting_down: bool,
   closed: bool,
   per_connection: Option<crate::tls::QuicTls>,
+  on_handshake_failure: Option<crate::tls::HandshakeObserver>,
 }
 
 impl Endpoint {
@@ -106,13 +108,15 @@ impl Endpoint {
       shutting_down: false,
       closed: false,
       per_connection: None,
+      on_handshake_failure: None,
     }
   }
 
   /// An endpoint that gives each connection its own copy of `tls`, so the identity its handshake presented is known.
-  pub(crate) fn per_connection(tls: crate::tls::QuicTls) -> Self {
+  pub(crate) fn per_connection(tls: crate::tls::QuicTls, on_handshake_failure: Option<crate::tls::HandshakeObserver>) -> Self {
     let mut endpoint = Self::new(tls.quic.clone());
     endpoint.per_connection = Some(tls);
+    endpoint.on_handshake_failure = on_handshake_failure;
     endpoint
   }
 
@@ -152,7 +156,7 @@ impl Endpoint {
         };
         match self.endpoint.accept(incoming, now, &mut self.buf, config) {
           Ok((handle, conn)) => {
-            self.conns.insert(handle, Conn { conn, control: None, uni: HashMap::new(), streams: HashMap::new(), unacked: Default::default(), next_stream: 0, going_away: false, drained_at: None, closing: false, presented });
+            self.conns.insert(handle, Conn { conn, control: None, uni: HashMap::new(), streams: HashMap::new(), unacked: Default::default(), next_stream: 0, going_away: false, drained_at: None, closing: false, presented, established: false });
             self.process(handle, now, out);
           }
           Err(e) => {
@@ -192,8 +196,21 @@ impl Endpoint {
       let Some(c) = self.conns.get_mut(&handle) else { return };
       let Some(event) = c.conn.poll() else { break };
       match event {
-        QuicEvent::Connected => self.open_control(handle),
-        QuicEvent::ConnectionLost { reason } => self.lost(handle, map_lost(&reason), out),
+        QuicEvent::Connected => {
+          c.established = true;
+          self.open_control(handle)
+        }
+        QuicEvent::ConnectionLost { reason } => {
+          if !c.established
+            && !self.shutting_down
+            && let Some(observer) = &self.on_handshake_failure
+          {
+            let server_name = c.presented.as_ref().and_then(|p| p.server_name());
+            let timed_out = matches!(reason, ConnectionError::TimedOut);
+            observer(&crate::tls::HandshakeFailure { peer: c.conn.remote_address(), server_name, timed_out, quic: true });
+          }
+          self.lost(handle, map_lost(&reason), out)
+        }
         QuicEvent::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
           let mut opened = Vec::new();
           while let Some(stream) = c.conn.streams().accept(Dir::Uni) {

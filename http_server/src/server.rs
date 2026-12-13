@@ -16,7 +16,7 @@ use crate::Error;
 use crate::driver::{StreamConfig, run_stream};
 use crate::engine::ServerEngine;
 use crate::request::{ConnInfo, Handler};
-use crate::tls::{Presented, TlsConfig};
+use crate::tls::{HandshakeFailure, HandshakeObserver, Presented, TlsConfig};
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -27,11 +27,12 @@ pub struct ServerBuilder {
   h2_max_streams: u32,
   handshake_timeout: Duration,
   idle_timeout: Option<Duration>,
+  on_handshake_failure: Option<HandshakeObserver>,
 }
 
 impl Default for ServerBuilder {
   fn default() -> Self {
-    Self { tls: None, http2: true, h2_max_streams: 256, handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT, idle_timeout: Some(DEFAULT_IDLE_TIMEOUT) }
+    Self { tls: None, http2: true, h2_max_streams: 256, handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT, idle_timeout: Some(DEFAULT_IDLE_TIMEOUT), on_handshake_failure: None }
   }
 }
 
@@ -66,6 +67,12 @@ impl ServerBuilder {
     self
   }
 
+  /// Called once for each TLS handshake that fails or times out, over TCP or QUIC, on the task that ran it. Keep it short: it holds up that task.
+  pub fn on_handshake_failure(mut self, f: impl Fn(&HandshakeFailure) + Send + Sync + 'static) -> Self {
+    self.on_handshake_failure = Some(Arc::new(f));
+    self
+  }
+
   pub fn build<H: Handler>(self, handler: H) -> Result<Server<H>, Error> {
     #[allow(unused_mut)]
     let mut alpn = Vec::new();
@@ -85,6 +92,7 @@ impl ServerBuilder {
         h2_max_streams: self.h2_max_streams,
         handshake_timeout: self.handshake_timeout,
         idle_timeout: self.idle_timeout,
+        on_handshake_failure: self.on_handshake_failure,
         stop,
         tasks: AtomicUsize::new(0),
         done: Notify::new(),
@@ -101,6 +109,7 @@ struct Inner<H> {
   h2_max_streams: u32,
   handshake_timeout: Duration,
   idle_timeout: Option<Duration>,
+  on_handshake_failure: Option<HandshakeObserver>,
   stop: watch::Sender<bool>,
   /// Accept loops and connections still running.
   tasks: AtomicUsize,
@@ -200,7 +209,7 @@ impl<H: Handler> Server<H> {
     let tls = self.inner.tls.clone().ok_or_else(|| Error::Tls("HTTP/3 needs a TLS configuration".into()))?;
     socket.set_nonblocking(true)?;
     let addr = socket.local_addr()?;
-    let endpoint = crate::h3::Endpoint::per_connection(tls.quic()?);
+    let endpoint = crate::h3::Endpoint::per_connection(tls.quic()?, self.inner.on_handshake_failure.clone());
     let task = Task::new(&self.inner);
     let stop = self.inner.stop.subscribe();
     let handler = self.inner.handler.clone();
@@ -253,14 +262,20 @@ async fn accept_tcp<H: Handler>(inner: Arc<Inner<H>>, sock: tokio::net::TcpStrea
       let Ok(conn) = rustls::ServerConnection::new(config) else { return };
       let mut io = Io::Tls(Box::new((sock, conn.into())));
       let deadline = Instant::now() + inner.handshake_timeout;
+      let failed = |io: &Io, timed_out: bool| {
+        if let Some(observer) = &inner.on_handshake_failure {
+          observer(&HandshakeFailure { peer, server_name: io.server_name().map(str::to_owned), timed_out, quic: false });
+        }
+      };
       loop {
         match io.handshake() {
           Ok(None) => break,
           Ok(Some(interest)) => match reg.wait(io.fd(), interest, Some(deadline)).await {
             Ok(true) => {}
-            _ => return,
+            Ok(false) => return failed(&io, true),
+            Err(_) => return failed(&io, false),
           },
-          Err(_) => return,
+          Err(_) => return failed(&io, false),
         }
       }
       let server_name = io.server_name().map(str::to_owned);
