@@ -1,6 +1,6 @@
 # Usage Guide: fibre_crypt
 
-How to sign and verify with the hybrid Ed25519 and ML-DSA-65 signature.
+How to sign and verify with the hybrid Ed25519 and ML-DSA-65 signature and how to seal a secret with the hybrid X25519 and ML-KEM-768 key.
 
 ## Table of Contents
 
@@ -8,6 +8,7 @@ How to sign and verify with the hybrid Ed25519 and ML-DSA-65 signature.
 * [Quick Start](#quick-start)
 * [Keeping Keys](#keeping-keys)
 * [Choosing a Context](#choosing-a-context)
+* [Sealing a Secret](#sealing-a-secret)
 * [Error Handling](#error-handling)
 
 ## Core Concepts
@@ -16,6 +17,9 @@ How to sign and verify with the hybrid Ed25519 and ML-DSA-65 signature.
 * **ML-DSA-65**: the NIST post-quantum signature from FIPS 204, at the security level of AES-192. fibre_crypt takes it from libcrux.
 * **Signing key**: what signs. Its text form holds two 32-byte seeds and is secret.
 * **Verifying key**: what checks a signature. Its text form, `ed25519-mldsa65:<base64>`, is what a receiving side lists as trusted.
+* **Sealed value**: a message only the holder of an opening key can read. It is sealed with X25519 and ML-KEM-768 (FIPS 203) together and opens only with both.
+* **Opening key**: the recipient's secret key, `x25519-mlkem768-secret:<base64>`.
+* **Sealing key**: the opening key's public half, `x25519-mlkem768:<base64>`. Anyone sealing to the recipient holds it.
 * **Context**: a label of up to 255 bytes the signer and the verifier give alike, such as `artifact`. A signature made under one context does not verify under another.
 
 ## Quick Start
@@ -69,6 +73,26 @@ let token = key.sign(b"session-token", token_bytes)?;
 
 Put everything the signature has to vouch for in the message: the name, the version and the content hash of an artifact, not the hash alone.
 
+## Sealing a Secret
+
+The recipient makes the key pair once and hands out the sealing key. Anyone holding it seals. Only the opening key opens.
+
+```rust
+use fibre_crypt::seal::{OpeningKey, SealingKey};
+
+let key = OpeningKey::generate()?;
+std::fs::write("group.key", key.to_text().as_bytes())?;
+std::fs::write("group.pub", key.sealing_key().to_text())?;
+
+let recipient = SealingKey::from_text(&std::fs::read_to_string("group.pub")?)?;
+let sealed = recipient.seal(b"config-secret", b"the database password")?;
+
+let opener = OpeningKey::from_text(&std::fs::read_to_string("group.key")?)?;
+let password = opener.open(b"config-secret", &sealed)?;
+```
+
+`open` answers a `Zeroizing<Vec<u8>>`, wiped when it drops. A value sealed under one context does not open under another, so a secret sealed for one purpose cannot be handed to another. Sealing the same message twice gives two different values.
+
 ## Error Handling
 
 ```rust
@@ -82,3 +106,5 @@ match trusted.verify(b"artifact", message, &signature) {
 ```
 
 `Mismatch` never says which half failed. `Text` names what was being read when a key or a signature is malformed.
+
+`seal::Error` reads the same way: `Mismatch` for a wrong key, a wrong context or a changed byte, `Version` and `Length` for a value that is not a sealed value this crate wrote.

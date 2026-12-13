@@ -5,10 +5,10 @@ edition = "2024"
 license = "MPL-2.0"
 authors = ["Excerion Sun <dev@excsn.com>"]
 
-description = "Hybrid post-quantum cryptography on ring and libcrux. Signing: Ed25519 beside ML-DSA-65, both of which must verify."
+description = "Hybrid post-quantum cryptography on ring and libcrux. Signing: Ed25519 beside ML-DSA-65, both of which must verify. Sealing: X25519 beside ML-KEM-768, both of which an opener needs."
 repository = "https://github.com/excsn/fibre"
 readme = "README.md"
-keywords = ["ml-dsa", "post-quantum", "signature", "ed25519", "hybrid"]
+keywords = ["ml-dsa", "ml-kem", "post-quantum", "signature", "hybrid"]
 categories = ["cryptography"]
 
 include = [
@@ -21,16 +21,20 @@ include = [
 ]
 
 [features]
-default = ["sign"]
+default = ["sign", "seal"]
 sign = ["dep:libcrux-ml-dsa", "dep:ring", "dep:base64"]
+seal = ["dep:libcrux-ml-kem", "dep:libcrux-curve25519", "dep:ring", "dep:base64"]
 probe = []
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
+libcrux-curve25519 = { version = "0.0.10", optional = true }
 libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa65"], optional = true }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"], optional = true }
 ring = { version = "0.17", optional = true }
 thiserror = "2"
 zeroize = "1.8.2"
 
 [dev-dependencies]
+base64 = "0.22"
 ring = "0.17"

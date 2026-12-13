@@ -1116,7 +1116,9 @@ name = "fibre_crypt"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "libcrux-curve25519",
  "libcrux-ml-dsa",
+ "libcrux-ml-kem",
  "ring",
  "thiserror",
  "zeroize",
@@ -2292,6 +2294,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libcrux-curve25519"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03c041d754efacdaa80814b216e9f4378c80ee8d2d92348f2316db549b5deff7"
+dependencies = [
+ "libcrux-hacl-rs",
+ "libcrux-macros 0.0.4",
+ "libcrux-secrets 0.0.8",
+ "libcrux-traits 0.0.10",
+]
+
+[[package]]
+name = "libcrux-hacl-rs"
+version = "0.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "762189c1588b1b79ebd035cb7685d9c4eb5ecf4a8cd39806e33f3850ac25bc8c"
+dependencies = [
+ "libcrux-macros 0.0.4",
+]
+
+[[package]]
 name = "libcrux-intrinsics"
 version = "0.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2314,6 +2337,16 @@ dependencies = [
 
 [[package]]
 name = "libcrux-macros"
+version = "0.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2afdd4da30d6e23f76bd6f3ad61be5c773720349eef3e791f8b79cfea3fe1436"
+dependencies = [
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "libcrux-macros"
 version = "0.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53ad01308a93d9ba66b6b77b596766a6dd1a38a62eecdfc5337bc0d320a13a2e"
@@ -2331,7 +2364,7 @@ dependencies = [
  "core-models",
  "hax-lib 0.4.2",
  "libcrux-intrinsics 0.0.11",
- "libcrux-macros",
+ "libcrux-macros 0.0.5",
  "libcrux-platform 0.0.5",
  "libcrux-secrets 0.0.9",
  "libcrux-sha3 0.0.13",
