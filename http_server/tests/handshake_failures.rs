@@ -29,6 +29,8 @@ per_protocol!(h2, H2; a_refused_certificate_is_reported_with_the_name_asked_for)
 #[cfg(feature = "http3")]
 per_protocol!(h3, H3; a_refused_certificate_is_reported_with_the_name_asked_for);
 per_protocol!(handed_over_h1_tls, H1Tls; a_handed_over_failure_is_reported_with_the_announced_peer, a_silent_client_is_reported_as_timed_out);
+#[cfg(feature = "http3")]
+per_protocol!(h3_client, H3; a_client_that_rejects_the_certificate_is_reported_at_once);
 
 struct NoCertificate;
 
@@ -139,4 +141,14 @@ async fn a_silent_client_is_reported_as_timed_out(proto: Proto) {
   assert!(failure.timed_out);
   assert_eq!(failure.server_name, None);
   assert_eq!(failure.peer.to_string(), ANNOUNCED_PEER);
+}
+
+async fn a_client_that_rejects_the_certificate_is_reported_at_once(proto: Proto) {
+  let reports = Reports::default();
+  let server = reports.builder(proto, TlsConfig::new(cert(&["localhost"]).identity)).build(handler()).unwrap();
+  let port = bind_udp(&server);
+
+  assert!(client(proto).get(format!("https://localhost:{port}/")).send().await.is_err(), "the client trusts another certificate");
+  let failure = reports.first().await;
+  assert!(!failure.timed_out, "the client's close reached the server, so it did not wait out its idle timeout");
 }

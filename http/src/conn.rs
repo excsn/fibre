@@ -162,18 +162,15 @@ impl State {
     self.apply();
     self.closed = true;
     self.pending.clear();
+    self.wire.clear();
     for slot in self.slots.values_mut() {
       slot.waiter.wake();
     }
   }
 
   /// Seals pending output into `wire`. The socket write happens in `Conn::release`, outside the lock.
+  /// A closed connection still seals what the engine queued before closing, such as a QUIC CONNECTION_CLOSE or an HTTP/2 GOAWAY, for one last write.
   fn flush_now(&mut self) {
-    if self.closed {
-      self.pending.clear();
-      self.wire.clear();
-      return;
-    }
     let Wire::Stream(wire) = &mut self.wire else { return };
     if let Err(e) = self.io.seal(&mut self.pending, wire) {
       self.broken(e);
@@ -458,7 +455,7 @@ impl Conn {
   /// Drops the lock, first writing out sealed bytes if nobody else is: write combining. Bytes sealed by others while this writes go out in the next round. A full socket leaves the rest in `wire` for the leader, which then waits for writable.
   fn release<'a>(&'a self, mut st: Guard<'a>) -> bool {
     loop {
-      if st.writing || st.wire.is_empty() || st.closed {
+      if st.writing || st.wire.is_empty() {
         return !st.wire.is_empty() && !st.writing && !st.closed;
       }
       st.writing = true;
@@ -474,7 +471,7 @@ impl Conn {
 
   async fn release_async<'a>(&'a self, mut st: Guard<'a>) -> bool {
     loop {
-      if st.writing || st.wire.is_empty() || st.closed {
+      if st.writing || st.wire.is_empty() {
         return !st.wire.is_empty() && !st.writing && !st.closed;
       }
       st.writing = true;

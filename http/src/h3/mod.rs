@@ -105,7 +105,11 @@ impl Engine {
           self.connected = true;
           self.open_control();
         }
-        QuicEvent::ConnectionLost { reason } => self.end(Some(map_lost(&reason)), out),
+        QuicEvent::ConnectionLost { reason } => {
+          // The CONNECTION_CLOSE quinn queued for a locally detected error goes out before the socket closes.
+          self.transmit(now, out);
+          self.end(Some(map_lost(&reason)), out)
+        }
         QuicEvent::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
           while let Some(stream) = self.conn.streams().accept(Dir::Uni) {
             self.uni.insert(stream, Uni::Unknown(BytesMut::new()));
