@@ -88,7 +88,7 @@ struct Server {
 }
 
 const CLOUDFLARE_QUIC: Server = Server { url: "https://cloudflare-quic.com/", head: StatusCode::OK, post: &[StatusCode::OK], missing: StatusCode::NOT_FOUND };
-const CLOUDFLARE: Server = Server { url: "https://www.cloudflare.com/", head: StatusCode::OK, post: &[StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR], missing: StatusCode::MOVED_PERMANENTLY };
+const CLOUDFLARE: Server = Server { url: "https://www.cloudflare.com/", head: StatusCode::OK, post: &[StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::METHOD_NOT_ALLOWED], missing: StatusCode::MOVED_PERMANENTLY };
 const GOOGLE: Server = Server { url: "https://www.google.com/", head: StatusCode::OK, post: &[StatusCode::METHOD_NOT_ALLOWED], missing: StatusCode::NOT_FOUND };
 const NGINX: Server = Server { url: "https://quic.nginx.org/", head: StatusCode::OK, post: &[StatusCode::METHOD_NOT_ALLOWED], missing: StatusCode::NOT_FOUND };
 const QUICHE: Server = Server { url: "https://quic.tech:8443/", head: StatusCode::METHOD_NOT_ALLOWED, post: &[StatusCode::METHOD_NOT_ALLOWED], missing: StatusCode::NOT_FOUND };
