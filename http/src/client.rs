@@ -64,6 +64,7 @@ struct Inner {
 pub struct ClientBuilder {
   pool: Option<Pool>,
   timeout: Option<Duration>,
+  connect_timeout: Option<Duration>,
   redirects: usize,
   decompress: bool,
   default_headers: HeaderMap,
@@ -94,6 +95,7 @@ impl Default for ClientBuilder {
     Self {
       pool: None,
       timeout: None,
+      connect_timeout: None,
       redirects: DEFAULT_REDIRECTS,
       decompress: true,
       default_headers: HeaderMap::new(),
@@ -134,6 +136,12 @@ impl ClientBuilder {
   }
 
   /// The most redirects a request follows, 10 by default. 0 hands every redirect back as the response.
+  /// The most time opening one connection may take: the name lookup on the async client, the TCP connect, a proxy tunnel and the TLS or QUIC handshake. A request's own deadline still applies when it comes sooner.
+  pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+    self.connect_timeout = Some(timeout);
+    self
+  }
+
   pub fn redirects(mut self, n: usize) -> Self {
     self.redirects = n;
     self
@@ -349,6 +357,7 @@ impl ClientBuilder {
         h2_keep_alive: self.h2_keep_alive_interval.map(|interval| (interval, self.h2_keep_alive_timeout)),
         proxies: self.proxies.unwrap_or_else(crate::proxy::Proxies::from_env),
         user_agent: self.user_agent.to_str().unwrap_or(DEFAULT_USER_AGENT).to_owned(),
+        connect_timeout: self.connect_timeout,
         #[cfg(feature = "http3")]
         h3,
       },
@@ -487,6 +496,19 @@ impl<M> RequestBuilder<M> {
         self.headers.append(n, v);
       }
       _ => self.error = Some(Error::Protocol(format!("invalid header {name}"))),
+    }
+    self
+  }
+
+  /// Sets `Authorization` to HTTP Basic credentials (RFC 7617), replacing any already set. No password sends an empty one.
+  pub fn basic_auth(mut self, username: &str, password: Option<&str>) -> Self {
+    let credentials = crate::proxy::base64(format!("{username}:{}", password.unwrap_or("")).as_bytes());
+    match HeaderValue::from_str(&format!("Basic {credentials}")) {
+      Ok(mut value) => {
+        value.set_sensitive(true);
+        self.headers.insert(http::header::AUTHORIZATION, value);
+      }
+      Err(_) => self.error = Some(Error::Protocol("invalid header authorization".into())),
     }
     self
   }

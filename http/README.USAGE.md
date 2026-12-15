@@ -16,6 +16,7 @@ How to send HTTP requests with fibre_http from blocking code, async code and bot
   * [Switching a body](#switching-a-body)
 * [Sending a Request](#sending-a-request)
   * [Headers and query](#headers-and-query)
+  * [Basic credentials](#basic-credentials)
   * [Bodies](#bodies)
   * [Streaming a body](#streaming-a-body)
   * [Expect: 100-continue](#expect-100-continue)
@@ -23,6 +24,7 @@ How to send HTTP requests with fibre_http from blocking code, async code and bot
   * [Whole bodies](#whole-bodies)
   * [Chunks and readers](#chunks-and-readers)
   * [Statuses](#statuses)
+  * [Building a response in a test](#building-a-response-in-a-test)
 * [Using HTTP/2](#using-http2)
 * [Using HTTP/3](#using-http3)
   * [Learning HTTP/3 from Alt-Svc](#learning-http3-from-alt-svc)
@@ -158,6 +160,14 @@ let response = client
 
 Query pairs are form-encoded and added after any query already in the URL.
 
+### Basic credentials
+
+```rust
+let response = client.get("https://api.example.com/me").basic_auth("alice", Some("s3cret")).send()?;
+```
+
+`basic_auth` sets `Authorization: Basic ...` and replaces one already set. Pass `None` to send an empty password.
+
 ### Bodies
 
 ```rust
@@ -232,6 +242,17 @@ match client.get(url).send()?.error_for_status() {
   Err(e) => return Err(e),
 }
 ```
+
+### Building a response in a test
+
+```rust
+let canned = http::Response::builder().status(404).header("x-reason", "gone").body("no such thing")?;
+let response = fibre_http::Response::<fibre_http::SyncBody>::from(canned);
+assert_eq!(response.status(), 404);
+assert_eq!(response.text()?, "no such thing");
+```
+
+The body is anything that converts to `Bytes`. `Response<AsyncBody>` is built the same way. `{:?}` on a response prints its status, version and headers, never its body.
 
 ## Using HTTP/2
 
@@ -336,6 +357,12 @@ let quick = client.get(url).timeout(Duration::from_millis(500)).send();
 ```
 
 The deadline covers waiting for a connection, sending, the response head and the whole body. Past it the call fails with `Error::Timeout`.
+
+```rust
+let client = fibre_http::SyncClient::builder().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(30)).build_sync()?;
+```
+
+`connect_timeout` limits opening one connection: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it the call fails with `Error::Timeout` too. Without it only the TCP connect is limited (to 30 s) and a handshake runs until the request's deadline.
 
 ## Going Through a Proxy
 

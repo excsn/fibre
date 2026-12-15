@@ -50,6 +50,8 @@ pub(crate) struct Dialer {
   pub h2_keep_alive: Option<(Duration, Duration)>,
   pub proxies: crate::proxy::Proxies,
   pub user_agent: String,
+  /// Bounds the whole dial. `None` leaves only the TCP connect bounded, by `CONNECT_TIMEOUT`.
+  pub connect_timeout: Option<Duration>,
   #[cfg(feature = "http3")]
   pub h3: Option<H3>,
 }
@@ -62,17 +64,32 @@ fn endpoint(key: &Key) -> (&str, u16) {
   }
 }
 
-fn remaining(deadline: Option<Instant>) -> Result<Duration, Error> {
+/// The time left until `deadline`, at most `cap`.
+fn remaining(deadline: Option<Instant>, cap: Duration) -> Result<Duration, Error> {
   match deadline {
     Some(d) => {
       let now = Instant::now();
       if now >= d {
         return Err(Error::Timeout);
       }
-      Ok((d - now).min(CONNECT_TIMEOUT))
+      Ok((d - now).min(cap))
     }
-    None => Ok(CONNECT_TIMEOUT),
+    None => Ok(cap),
   }
+}
+
+impl Dialer {
+  /// The most one TCP connect or QUIC handshake may take.
+  fn connect_cap(&self) -> Duration {
+    self.connect_timeout.unwrap_or(CONNECT_TIMEOUT)
+  }
+}
+
+/// The sooner of the request's deadline and the connect timeout's.
+fn dial_deadline(dialer: &Dialer, deadline: Option<Instant>) -> Option<Instant> {
+  let Some(timeout) = dialer.connect_timeout else { return deadline };
+  let connect = Instant::now() + timeout;
+  Some(deadline.map_or(connect, |d| d.min(connect)))
 }
 
 fn transport(dialer: &Dialer, key: &Key, sock: TcpStream) -> Result<Io, Error> {
@@ -133,12 +150,13 @@ fn finish(dialer: &Dialer, key: &Key, io: Io, reg: Registration) -> Result<Arc<C
 }
 
 pub(crate) fn dial_sync(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
+  let deadline = dial_deadline(dialer, deadline);
   let (host, port) = endpoint(key);
   let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
   let mut last = Error::Io(format!("no address for {host}"));
   let mut sock = None;
   for addr in addrs {
-    match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
+    match TcpStream::connect_timeout(&addr, remaining(deadline, dialer.connect_cap())?) {
       Ok(s) => {
         sock = Some(s);
         break;
@@ -178,7 +196,8 @@ async fn lookup_async(host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
 }
 
 pub(crate) async fn dial_async(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
-  let limit = remaining(deadline)?;
+  let deadline = dial_deadline(dialer, deadline);
+  let limit = remaining(deadline, dialer.connect_cap())?;
   let (host, port) = endpoint(key);
   let connect = async {
     let mut last = Error::Io(format!("no address for {host}"));
@@ -212,9 +231,9 @@ pub(crate) async fn dial_async(dialer: &Dialer, key: &Key, deadline: Option<Inst
 }
 
 #[cfg(feature = "http3")]
-fn h3_deadline(target: &H3Target, deadline: Option<Instant>) -> Result<Instant, Error> {
-  let limit = if target.fallback { H3_FALLBACK_TIMEOUT } else { CONNECT_TIMEOUT };
-  Ok(Instant::now() + remaining(deadline)?.min(limit))
+fn h3_deadline(dialer: &Dialer, target: &H3Target, deadline: Option<Instant>) -> Result<Instant, Error> {
+  let limit = if target.fallback { H3_FALLBACK_TIMEOUT } else { dialer.connect_cap() };
+  Ok(Instant::now() + remaining(dial_deadline(dialer, deadline), limit)?)
 }
 
 /// A QUIC connection to `addr`, not yet through its handshake.
@@ -231,7 +250,7 @@ fn h3_conn(h3: &H3, key: &Key, addr: SocketAddr, reg: Registration) -> Result<Ar
 #[cfg(feature = "http3")]
 pub(crate) fn dial_h3_sync(dialer: &Dialer, key: &Key, target: &H3Target, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
   let h3 = dialer.h3.as_ref().ok_or_else(|| Error::Protocol("HTTP/3 is not configured".into()))?;
-  let until = h3_deadline(target, deadline)?;
+  let until = h3_deadline(dialer, target, deadline)?;
   let mut last = Error::Io(format!("no address for {}", target.host));
   for addr in (target.host.as_str(), target.port).to_socket_addrs()? {
     let conn = h3_conn(h3, key, addr, Registration::default())?;
@@ -247,7 +266,7 @@ pub(crate) fn dial_h3_sync(dialer: &Dialer, key: &Key, target: &H3Target, deadli
 #[cfg(feature = "http3")]
 pub(crate) async fn dial_h3_async(dialer: &Dialer, key: &Key, target: &H3Target, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
   let h3 = dialer.h3.as_ref().ok_or_else(|| Error::Protocol("HTTP/3 is not configured".into()))?;
-  let until = h3_deadline(target, deadline)?;
+  let until = h3_deadline(dialer, target, deadline)?;
   let mut last = Error::Io(format!("no address for {}", target.host));
   for addr in lookup_async(&target.host, target.port).await? {
     let conn = h3_conn(h3, key, addr, Registration::default())?;

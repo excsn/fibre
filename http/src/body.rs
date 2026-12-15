@@ -12,6 +12,7 @@ use crate::engine::{Event, ExchangeId};
 use crate::pool::Lease;
 
 pub(crate) struct BodyState {
+  /// `None` once the exchange has ended. A body built from bytes never has one.
   lease: Option<Lease>,
   id: ExchangeId,
   deadline: Option<Instant>,
@@ -32,6 +33,11 @@ impl BodyState {
       state.drain_queued();
     }
     state
+  }
+
+  /// A body whose bytes are already here, with no exchange behind it.
+  fn buffered(bytes: Bytes) -> Self {
+    Self { lease: None, id: ExchangeId(0), deadline: None, done: true, leftover: bytes, trailers: None, decoder: None, limit: None, received: 0, queued: std::collections::VecDeque::new() }
   }
 
   /// Takes queued events without waiting. Returns whether the body reached its end.
@@ -206,6 +212,18 @@ pub struct SyncBody {
 
 pub struct AsyncBody {
   state: BodyState,
+}
+
+impl From<Bytes> for SyncBody {
+  fn from(bytes: Bytes) -> Self {
+    Self { state: BodyState::buffered(bytes) }
+  }
+}
+
+impl From<Bytes> for AsyncBody {
+  fn from(bytes: Bytes) -> Self {
+    Self { state: BodyState::buffered(bytes) }
+  }
 }
 
 impl SyncBody {

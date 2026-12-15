@@ -49,6 +49,19 @@ impl<B> Response<B> {
   }
 }
 
+impl<B> std::fmt::Debug for Response<B> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Response").field("status", &self.status).field("version", &self.version).field("headers", &self.headers).finish_non_exhaustive()
+  }
+}
+
+impl<T: Into<Bytes>, B: From<Bytes>> From<http::Response<T>> for Response<B> {
+  fn from(response: http::Response<T>) -> Self {
+    let (parts, body) = response.into_parts();
+    Self { status: parts.status, version: parts.version, headers: parts.headers, body: B::from(body.into()) }
+  }
+}
+
 impl Response<SyncBody> {
   pub fn to_async(self) -> Response<AsyncBody> {
     self.map_body(SyncBody::to_async)

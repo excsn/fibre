@@ -625,3 +625,162 @@ fn an_async_request_after_a_timed_out_one_times_out_too_on_a_one_connection_pool
   assert!(matches!(first, Err(Error::Timeout)), "{first:?}");
   assert!(matches!(second, Err(Error::Timeout)), "{second:?}");
 }
+
+#[test]
+fn the_connect_timeout_covers_a_stalled_tls_handshake() {
+  let addr = silent_server();
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let client = SyncClient::builder().no_proxy().connect_timeout(Duration::from_millis(300)).build_sync().unwrap();
+    let started = Instant::now();
+    let r = client.get(format!("https://{addr}/")).send().map(|_| ());
+    let _ = tx.send((r, started.elapsed()));
+  });
+  let (r, elapsed) = rx.recv_timeout(Duration::from_secs(5)).expect("the request ends");
+  assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+  assert!(elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn the_connect_timeout_covers_a_stalled_tls_handshake_on_the_async_client() {
+  let addr = silent_server();
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    rt.block_on(async move {
+      let client = AsyncClient::builder().no_proxy().connect_timeout(Duration::from_millis(300)).build_async().unwrap();
+      let started = Instant::now();
+      let r = client.get(format!("https://{addr}/")).send().await.map(|_| ());
+      let _ = tx.send((r, started.elapsed()));
+    });
+  });
+  let (r, elapsed) = rx.recv_timeout(Duration::from_secs(5)).expect("the request ends");
+  assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+  assert!(elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn the_connect_timeout_does_not_cover_the_response() {
+  let s = server(|_, _| {
+    std::thread::sleep(Duration::from_millis(500));
+    ok("late")
+  });
+  let client = SyncClient::builder().no_proxy().connect_timeout(Duration::from_millis(150)).build_sync().unwrap();
+  assert_eq!(client.get(s.url("/")).send().unwrap().text().unwrap(), "late");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_connect_timeout_does_not_cover_the_response_on_the_async_client() {
+  let s = server(|_, _| {
+    std::thread::sleep(Duration::from_millis(500));
+    ok("late")
+  });
+  let client = AsyncClient::builder().no_proxy().connect_timeout(Duration::from_millis(150)).build_async().unwrap();
+  assert_eq!(client.get(s.url("/")).send().await.unwrap().text().await.unwrap(), "late");
+}
+
+#[test]
+fn a_request_deadline_sooner_than_the_connect_timeout_ends_the_handshake() {
+  let addr = silent_server();
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let client = SyncClient::builder().no_proxy().connect_timeout(Duration::from_secs(30)).build_sync().unwrap();
+    let started = Instant::now();
+    let r = client.get(format!("https://{addr}/")).timeout(Duration::from_millis(300)).send().map(|_| ());
+    let _ = tx.send((r, started.elapsed()));
+  });
+  let (r, elapsed) = rx.recv_timeout(Duration::from_secs(5)).expect("the request ends");
+  assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+  assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn basic_auth_sends_the_username_and_password_as_rfc_7617_credentials() {
+  let s = server(|_, _| ok("x"));
+  let client = SyncClient::builder().no_proxy().build_sync().unwrap();
+  client.get(s.url("/")).basic_auth("Aladdin", Some("open sesame")).send().unwrap().text().unwrap();
+  assert_eq!(s.last().header("authorization"), Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="));
+}
+
+#[test]
+fn basic_auth_without_a_password_sends_an_empty_one() {
+  let s = server(|_, _| ok("x"));
+  let client = SyncClient::builder().no_proxy().build_sync().unwrap();
+  client.get(s.url("/")).basic_auth("user", None).send().unwrap().text().unwrap();
+  assert_eq!(s.last().header("authorization"), Some("Basic dXNlcjo="));
+}
+
+#[test]
+fn basic_auth_replaces_an_authorization_header_already_set() {
+  let s = server(|_, _| ok("x"));
+  let client = SyncClient::builder().no_proxy().build_sync().unwrap();
+  client.get(s.url("/")).header("authorization", "Bearer t").basic_auth("user", Some("pass")).send().unwrap().text().unwrap();
+  let seen = s.last();
+  let sent: Vec<_> = seen.headers.iter().filter(|(k, _)| k == "authorization").map(|(_, v)| v.as_str()).collect();
+  assert_eq!(sent, ["Basic dXNlcjpwYXNz"]);
+}
+
+#[test]
+fn a_response_built_from_an_http_response_reads_back_whole() {
+  let built = http::Response::builder().status(404).version(http::Version::HTTP_2).header("x-reason", "gone").body("no such thing").unwrap();
+  let r = fibre_http::Response::<fibre_http::SyncBody>::from(built);
+  assert_eq!(r.status(), 404);
+  assert_eq!(r.version(), http::Version::HTTP_2);
+  assert_eq!(r.headers()["x-reason"], "gone");
+  assert_eq!(r.text().unwrap(), "no such thing");
+}
+
+#[tokio::test]
+async fn an_async_response_built_from_an_http_response_reads_back_whole() {
+  let built = http::Response::builder().status(201).header("location", "/made").body(Bytes::from_static(b"made")).unwrap();
+  let r = fibre_http::Response::<fibre_http::AsyncBody>::from(built);
+  assert_eq!(r.status(), 201);
+  assert_eq!(r.headers()["location"], "/made");
+  assert_eq!(r.bytes().await.unwrap(), "made");
+}
+
+#[test]
+fn a_built_response_reads_in_chunks_and_through_read_and_ends_once() {
+  let mut r = fibre_http::Response::<fibre_http::SyncBody>::from(http::Response::new(vec![1u8, 2, 3]));
+  assert_eq!(r.body_mut().chunk().unwrap(), Some(Bytes::from_static(&[1, 2, 3])));
+  assert_eq!(r.body_mut().chunk().unwrap(), None);
+  assert_eq!(r.body_mut().chunk().unwrap(), None);
+  assert!(r.body_mut().trailers().is_none());
+
+  let mut read = Vec::new();
+  fibre_http::Response::<fibre_http::SyncBody>::from(http::Response::new("abcdef")).into_body().read_to_end(&mut read).unwrap();
+  assert_eq!(read, b"abcdef");
+
+  let empty = fibre_http::Response::<fibre_http::SyncBody>::from(http::Response::new(Bytes::new()));
+  assert_eq!(empty.bytes().unwrap(), "");
+}
+
+#[tokio::test]
+async fn a_built_response_switches_between_sync_and_async() {
+  let r = fibre_http::Response::<fibre_http::SyncBody>::from(http::Response::new("swapped"));
+  let r = r.to_async().to_sync().to_async();
+  assert_eq!(r.text().await.unwrap(), "swapped");
+}
+
+#[test]
+fn a_built_error_response_fails_error_for_status() {
+  let built = http::Response::builder().status(503).body("down").unwrap();
+  let r = fibre_http::Response::<fibre_http::SyncBody>::from(built);
+  assert!(matches!(r.error_for_status().map(|_| ()), Err(Error::Status(503))));
+}
+
+#[test]
+fn a_response_formats_with_debug_showing_status_and_headers_and_not_the_body() {
+  let built = http::Response::builder().status(418).header("x-kind", "teapot").body("secret body").unwrap();
+  let r: Result<fibre_http::Response<fibre_http::SyncBody>, Error> = Ok(fibre_http::Response::from(built));
+  let shown = format!("{r:?}");
+  assert!(shown.contains("418"), "{shown}");
+  assert!(shown.contains("x-kind") && shown.contains("teapot"), "{shown}");
+  assert!(!shown.contains("secret body"), "{shown}");
+
+  let live = server(|_, _| ok("live body"));
+  let r = SyncClient::builder().no_proxy().build_sync().unwrap().get(live.url("/")).send();
+  let shown = format!("{r:?}");
+  assert!(shown.contains("200"), "{shown}");
+  assert!(!shown.contains("live body"), "{shown}");
+}
