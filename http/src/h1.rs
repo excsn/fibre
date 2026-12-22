@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use ureq_proto::BodyMode;
 use ureq_proto::client::state::{Await100, Prepare, RecvBody, RecvResponse, SendBody};
 use ureq_proto::client::{Await100Result, Call, RecvBodyResult, RecvResponseResult, SendRequestResult};
@@ -21,10 +21,25 @@ const MAX_HEAD: usize = 64 * 1024;
 enum State {
   Idle,
   Await100(Call<Await100>, Instant),
-  SendBody(Call<SendBody>),
-  RecvResponse(Call<RecvResponse>),
-  RecvBody(Call<RecvBody>),
+  Exchange {
+    /// The request body, until its end has been sent.
+    send: Option<Call<SendBody>>,
+    /// The response. `None` while the request body is being sent and no answer has arrived.
+    recv: Option<Recv>,
+  },
   Closed,
+}
+
+enum Recv {
+  Head(Call<RecvResponse>),
+  Body(Call<RecvBody>),
+}
+
+/// What reading a response came to.
+enum Received {
+  More(Recv),
+  End { must_close: bool },
+  Failed(Error),
 }
 
 pub struct Engine {
@@ -32,13 +47,15 @@ pub struct Engine {
   /// Request lines carry the whole URI, for a forward proxy.
   absolute: bool,
   current: Option<ExchangeId>,
+  /// The request in flight said `Connection: close`.
+  closing: bool,
   next_id: u64,
   scratch: Vec<u8>,
 }
 
 impl Engine {
   pub fn new() -> Self {
-    Self { state: State::Idle, absolute: false, current: None, next_id: 1, scratch: vec![0; WRITE_CHUNK] }
+    Self { state: State::Idle, absolute: false, current: None, closing: false, next_id: 1, scratch: vec![0; WRITE_CHUNK] }
   }
 
   /// An engine whose request lines carry the whole URI, as a forward proxy needs.
@@ -77,30 +94,73 @@ impl Engine {
   fn end_await(&mut self, call: Call<Await100>, out: &mut Output) {
     match call.proceed() {
       Ok(Await100Result::SendBody(call)) => {
-        self.state = State::SendBody(call);
+        self.state = State::Exchange { send: Some(call), recv: None };
         if let Some(id) = self.current {
           out.events.push((id, Event::Writable));
         }
       }
-      Ok(Await100Result::RecvResponse(call)) => self.state = State::RecvResponse(call),
+      Ok(Await100Result::RecvResponse(call)) => self.state = State::Exchange { send: None, recv: Some(Recv::Head(call)) },
       Err(e) => self.fail(protocol(e), out),
     }
   }
 
-  fn after_head(&mut self, result: Option<RecvResponseResult>, out: &mut Output) {
-    match result {
-      Some(RecvResponseResult::RecvBody(call)) => self.state = State::RecvBody(call),
-      Some(RecvResponseResult::Redirect(call)) => self.finish(call.must_close_connection(), out),
-      Some(RecvResponseResult::Cleanup(call)) => self.finish(call.must_close_connection(), out),
-      None => self.fail(Error::Protocol("response could not proceed".into()), out),
-    }
-  }
-
-  fn after_body(&mut self, result: Option<RecvBodyResult>, out: &mut Output) {
-    match result {
-      Some(RecvBodyResult::Redirect(call)) => self.finish(call.must_close_connection(), out),
-      Some(RecvBodyResult::Cleanup(call)) => self.finish(call.must_close_connection(), out),
-      None => self.fail(Error::Protocol("body could not proceed".into()), out),
+  /// Reads as much of the response as `input` holds.
+  fn receive(&mut self, mut recv: Recv, input: &mut BytesMut, out: &mut Output) -> Received {
+    let done = |must_close| Received::End { must_close };
+    loop {
+      recv = match recv {
+        Recv::Head(mut call) => match call.try_response(input, false) {
+          Ok((used, Some(response))) => {
+            input.advance(used);
+            let (parts, ()) = response.into_parts();
+            if let Some(id) = self.current {
+              out.events.push((id, Event::Head(ResponseHead::new(parts.status, parts.version, parts.headers))));
+            }
+            match call.proceed() {
+              Some(RecvResponseResult::RecvBody(call)) => Recv::Body(call),
+              Some(RecvResponseResult::Redirect(call)) => return done(call.must_close_connection()),
+              Some(RecvResponseResult::Cleanup(call)) => return done(call.must_close_connection()),
+              None => return Received::Failed(Error::Protocol("response could not proceed".into())),
+            }
+          }
+          Ok((0, None)) if input.len() > MAX_HEAD => return Received::Failed(Error::Protocol(format!("response head over {MAX_HEAD} bytes"))),
+          Ok((0, None)) => return Received::More(Recv::Head(call)),
+          Ok((used, None)) => {
+            input.advance(used);
+            Recv::Head(call)
+          }
+          Err(e) => return Received::Failed(protocol(e)),
+        },
+        Recv::Body(mut call) => {
+          if !matches!(call.body_mode(), BodyMode::CloseDelimited) && call.can_proceed() {
+            return match call.proceed() {
+              Some(RecvBodyResult::Redirect(call)) => done(call.must_close_connection()),
+              Some(RecvBodyResult::Cleanup(call)) => done(call.must_close_connection()),
+              None => Received::Failed(Error::Protocol("body could not proceed".into())),
+            };
+          }
+          if input.is_empty() {
+            return Received::More(Recv::Body(call));
+          }
+          let mut decoded = vec![0u8; input.len()];
+          match call.read(input, &mut decoded) {
+            Ok((used, n)) => {
+              input.advance(used);
+              if n > 0 {
+                decoded.truncate(n);
+                if let Some(id) = self.current {
+                  out.events.push((id, Event::Data(Bytes::from(decoded))));
+                }
+              }
+              if used == 0 && n == 0 && !call.can_proceed() {
+                return Received::More(Recv::Body(call));
+              }
+              Recv::Body(call)
+            }
+            Err(e) => return Received::Failed(protocol(e)),
+          }
+        }
+      };
     }
   }
 }
@@ -126,6 +186,22 @@ fn protocol(e: ureq_proto::Error) -> Error {
   Error::Protocol(e.to_string())
 }
 
+/// Reads the answer to a request whose body is still being sent. `ureq-proto` starts on a response only after the whole request, so this is a request with nothing left to send. `closing` as in `Engine`.
+fn early_response(closing: bool, scratch: &mut [u8]) -> Result<Recv, Error> {
+  let mut request = http::Request::get("http://early.invalid/");
+  if closing {
+    request = request.header(http::header::CONNECTION, "close");
+  }
+  let mut call = Call::new(request.body(()).expect("a fixed request")).map_err(protocol)?.proceed();
+  while !call.can_proceed() {
+    call.write(scratch).map_err(protocol)?;
+  }
+  match call.proceed().map_err(protocol)? {
+    Some(SendRequestResult::RecvResponse(call)) => Ok(Recv::Head(call)),
+    _ => Err(Error::Protocol("response could not proceed".into())),
+  }
+}
+
 fn request(head: RequestHead) -> Result<Call<Prepare>, ureq_proto::Error> {
   let mut builder = http::Request::builder().method(head.method).uri(head.uri).version(head.version);
   if let Some(headers) = builder.headers_mut() {
@@ -148,6 +224,8 @@ impl engine::Engine for Engine {
     let id = ExchangeId(self.next_id);
     self.next_id += 1;
     self.current = Some(id);
+
+    self.closing = head.headers.get_all(http::header::CONNECTION).iter().any(|v| v.to_str().is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))));
 
     let absolute = (self.absolute && head.method != http::Method::CONNECT).then(|| head.uri.to_string());
     let mut call = match request(head) {
@@ -173,8 +251,8 @@ impl engine::Engine for Engine {
     out.net.push(NetAction::Send(Bytes::from(written)));
 
     match call.proceed() {
-      Ok(Some(SendRequestResult::SendBody(call))) => self.state = State::SendBody(call),
-      Ok(Some(SendRequestResult::RecvResponse(call))) => self.state = State::RecvResponse(call),
+      Ok(Some(SendRequestResult::SendBody(call))) => self.state = State::Exchange { send: Some(call), recv: None },
+      Ok(Some(SendRequestResult::RecvResponse(call))) => self.state = State::Exchange { send: None, recv: Some(Recv::Head(call)) },
       Ok(Some(SendRequestResult::Await100(call))) => self.state = State::Await100(call, now + EXPECT_WAIT),
       Ok(None) => self.fail(Error::Protocol("request head incomplete".into()), out),
       Err(e) => self.fail(protocol(e), out),
@@ -186,12 +264,12 @@ impl engine::Engine for Engine {
     if self.current != Some(id) {
       return 0;
     }
-    if matches!(self.state, State::RecvResponse(_) | State::RecvBody(_)) {
+    let State::Exchange { send, .. } = &mut self.state else {
+      return 0;
+    };
+    let Some(call) = send else {
       // The server answered before taking the body, so it is not sent; it counts as taken so the caller moves on.
       return data.len();
-    }
-    let State::SendBody(call) = &mut self.state else {
-      return 0;
     };
     let mut taken = 0;
     let mut written = Vec::new();
@@ -224,11 +302,13 @@ impl engine::Engine for Engine {
       self.fail(error, out);
       return taken;
     }
-    if end && call.can_proceed() {
-      let State::SendBody(call) = std::mem::replace(&mut self.state, State::Idle) else { unreachable!() };
-      match call.proceed() {
-        Some(call) => self.state = State::RecvResponse(call),
-        None => self.fail(Error::Protocol("request body incomplete".into()), out),
+    if end {
+      let State::Exchange { send, recv } = &mut self.state else { unreachable!() };
+      match send.take().and_then(Call::<SendBody>::proceed) {
+        Some(call) => {
+          recv.get_or_insert(Recv::Head(call));
+        }
+        None => self.fail(Error::Protocol("the request body ended before its content-length".into()), out),
       }
     }
     taken
@@ -264,62 +344,24 @@ impl engine::Engine for Engine {
             return;
           }
         },
-        State::RecvResponse(mut call) => match call.try_response(input, false) {
-          Ok((used, Some(response))) => {
-            input.advance(used);
-            let (parts, ()) = response.into_parts();
-            if let Some(id) = self.current {
-              out.events.push((id, Event::Head(ResponseHead::new(parts.status, parts.version, parts.headers))));
-            }
-            self.after_head(call.proceed(), out);
-          }
-          Ok((used, None)) => {
-            input.advance(used);
-            if used == 0 && input.len() > MAX_HEAD {
-              self.fail(Error::Protocol(format!("response head over {MAX_HEAD} bytes")), out);
-              return;
-            }
-            self.state = State::RecvResponse(call);
-            if used == 0 {
-              return;
-            }
-          }
-          Err(e) => {
-            self.fail(protocol(e), out);
+        State::Exchange { send, recv } => {
+          if recv.is_none() && input.is_empty() {
+            self.state = State::Exchange { send, recv };
             return;
           }
-        },
-        State::RecvBody(mut call) => {
-          let close_delimited = matches!(call.body_mode(), BodyMode::CloseDelimited);
-          if !close_delimited && call.can_proceed() {
-            self.after_body(call.proceed(), out);
-            continue;
-          }
-          if input.is_empty() {
-            self.state = State::RecvBody(call);
-            return;
-          }
-          let mut decoded = vec![0u8; input.len().max(1)];
-          match call.read(input, &mut decoded) {
-            Ok((used, n)) => {
-              input.advance(used);
-              if n > 0 {
-                decoded.truncate(n);
-                if let Some(id) = self.current {
-                  out.events.push((id, Event::Data(Bytes::from(decoded))));
-                }
-              }
-              let ended = !close_delimited && call.can_proceed();
-              self.state = State::RecvBody(call);
-              if ended {
-                continue;
-              }
-              if used == 0 && n == 0 {
-                return;
-              }
+          let recv = match recv {
+            Some(recv) => Ok(recv),
+            None => early_response(self.closing, &mut self.scratch),
+          };
+          match recv.map_or_else(Received::Failed, |recv| self.receive(recv, input, out)) {
+            Received::More(recv) => {
+              self.state = State::Exchange { send, recv: Some(recv) };
+              return;
             }
-            Err(e) => {
-              self.fail(protocol(e), out);
+            // The rest of an answered request's body has no reader and nothing can follow it.
+            Received::End { must_close } => self.finish(must_close || send.is_some(), out),
+            Received::Failed(e) => {
+              self.fail(e, out);
               return;
             }
           }
@@ -339,7 +381,7 @@ impl engine::Engine for Engine {
 
   fn on_eof(&mut self, out: &mut Output) {
     match std::mem::replace(&mut self.state, State::Idle) {
-      State::RecvBody(call) if matches!(call.body_mode(), BodyMode::CloseDelimited) => self.finish(true, out),
+      State::Exchange { recv: Some(Recv::Body(call)), .. } if matches!(call.body_mode(), BodyMode::CloseDelimited) => self.finish(true, out),
       State::Idle => self.shut(None, out),
       State::Closed => self.state = State::Closed,
       _ => self.fail(Error::Closed, out),

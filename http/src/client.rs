@@ -1038,18 +1038,40 @@ fn on_event(req: &Prepared, lease: Lease, id: crate::engine::ExchangeId, event: 
   }
 }
 
+/// What a streamed body still owes the length its request states.
+struct Left(Option<u64>);
+
+impl Left {
+  fn of(req: &Prepared) -> Self {
+    Left(req.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()))
+  }
+
+  /// Counts a piece of `n` bytes, 0 at the end.
+  fn take(&mut self, n: usize) -> Result<(), Error> {
+    let Some(left) = &mut self.0 else { return Ok(()) };
+    match left.checked_sub(n as u64) {
+      Some(0) if n == 0 => {}
+      Some(rest) if n > 0 => *left = rest,
+      Some(rest) => return Err(Error::Protocol(format!("the request body ended {rest} bytes before its content-length"))),
+      None => return Err(Error::Protocol("the request body is longer than its content-length".into())),
+    }
+    Ok(())
+  }
+}
+
 fn send_request_body_sync(req: &Prepared, lease: &Lease, id: crate::engine::ExchangeId) -> Result<(), Error> {
   match &req.body {
-    ReqBody::Full(b) => lease.conn.send_body_sync(id, b.clone(), true, req.deadline),
+    ReqBody::Full(b) => lease.conn.send_body_sync(id, b.clone(), true, req.deadline).map(|_| ()),
     ReqBody::Reader(slot, _) => {
       let mut reader = slot.lock().take().ok_or_else(|| Error::Protocol("the request body was already read".into()))?;
       let mut buf = vec![0u8; BODY_CHUNK];
+      let mut left = Left::of(req);
       loop {
         let n = reader.read(&mut buf)?;
-        if n == 0 {
-          return lease.conn.send_body_sync(id, Bytes::new(), true, req.deadline);
+        left.take(n)?;
+        if !lease.conn.send_body_sync(id, Bytes::copy_from_slice(&buf[..n]), n == 0, req.deadline)? || n == 0 {
+          return Ok(());
         }
-        lease.conn.send_body_sync(id, Bytes::copy_from_slice(&buf[..n]), false, req.deadline)?;
       }
     }
     ReqBody::Stream(..) => Err(Error::Protocol("a stream body needs the async client".into())),
@@ -1060,15 +1082,19 @@ fn send_request_body_sync(req: &Prepared, lease: &Lease, id: crate::engine::Exch
 async fn stream_request_body(conn: Arc<crate::conn::Conn>, id: crate::engine::ExchangeId, body: ReqBody) {
   let sent: Result<(), Error> = async {
     match body {
-      ReqBody::Full(b) => conn.send_body_async(id, b, true, None).await,
+      ReqBody::Full(b) => conn.send_body_async(id, b, true, None).await.map(|_| ()),
       ReqBody::Stream(slot, _) => {
         let mut stream = slot.lock().take().ok_or_else(|| Error::Protocol("the request body was already read".into()))?;
         loop {
           match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             Some(Ok(chunk)) if chunk.is_empty() => {}
-            Some(Ok(chunk)) => conn.send_body_async(id, chunk, false, None).await?,
+            Some(Ok(chunk)) => {
+              if !conn.send_body_async(id, chunk, false, None).await? {
+                return Ok(());
+              }
+            }
             Some(Err(e)) => return Err(e.into()),
-            None => return conn.send_body_async(id, Bytes::new(), true, None).await,
+            None => return conn.send_body_async(id, Bytes::new(), true, None).await.map(|_| ()),
           }
         }
       }
@@ -1083,15 +1109,24 @@ async fn stream_request_body(conn: Arc<crate::conn::Conn>, id: crate::engine::Ex
 
 async fn send_request_body_async(req: &Prepared, lease: &Lease, id: crate::engine::ExchangeId) -> Result<(), Error> {
   match &req.body {
-    ReqBody::Full(b) => lease.conn.send_body_async(id, b.clone(), true, req.deadline).await,
+    ReqBody::Full(b) => lease.conn.send_body_async(id, b.clone(), true, req.deadline).await.map(|_| ()),
     ReqBody::Stream(slot, _) => {
       let mut stream = slot.lock().take().ok_or_else(|| Error::Protocol("the request body was already read".into()))?;
+      let mut left = Left::of(req);
       loop {
         match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
           Some(Ok(chunk)) if chunk.is_empty() => {}
-          Some(Ok(chunk)) => lease.conn.send_body_async(id, chunk, false, req.deadline).await?,
+          Some(Ok(chunk)) => {
+            left.take(chunk.len())?;
+            if !lease.conn.send_body_async(id, chunk, false, req.deadline).await? {
+              return Ok(());
+            }
+          }
           Some(Err(e)) => return Err(e.into()),
-          None => return lease.conn.send_body_async(id, Bytes::new(), true, req.deadline).await,
+          None => {
+            left.take(0)?;
+            return lease.conn.send_body_async(id, Bytes::new(), true, req.deadline).await.map(|_| ());
+          }
         }
       }
     }

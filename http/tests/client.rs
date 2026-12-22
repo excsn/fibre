@@ -863,8 +863,8 @@ async fn tls_sends_a_body_larger_than_the_tls_send_buffer_async() {
   assert_eq!(echoed.as_ref(), up.as_slice());
 }
 
-/// Sizes at and past the 65,535-byte initial HTTP/2 window, so every response needs a WINDOW_UPDATE from the client.
-const PAST_THE_WINDOW: [usize; 3] = [65_536, 66_560, 200_000];
+/// Sizes past the server's 65,535-byte initial HTTP/2 window, so every request body needs a WINDOW_UPDATE. The last is past the client's 4 MiB too, so its response needs one as well.
+const PAST_THE_WINDOW: [usize; 4] = [65_536, 66_560, 200_000, (4 << 20) + 1];
 const CONCURRENT: usize = 8;
 const ROUNDS: usize = 3;
 const PER_REQUEST: Duration = Duration::from_secs(5);

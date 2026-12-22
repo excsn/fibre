@@ -121,7 +121,7 @@ One request, sent with `send`.
 
 On `RequestBuilder<Blocking>`:
 
-* `pub fn body_reader(self, reader: impl Read + Send + 'static, length: Option<u64>) -> Self`: with `None` the body goes out chunked over HTTP/1.1.
+* `pub fn body_reader(self, reader: impl Read + Send + 'static, length: Option<u64>) -> Self`: with `None` the body goes out chunked over HTTP/1.1. A reader that gives more or less than `length` fails the request with `Error::Protocol`.
 * `pub fn send(self) -> Result<Response<SyncBody>, Error>`
 
 On `RequestBuilder<Async>`:
@@ -225,6 +225,7 @@ A protocol engine: bytes or datagrams in, events and bytes or datagrams out, no 
 * `fn reset(&mut self, id: ExchangeId, out: &mut Output)`
 * `fn on_input(&mut self, input: Input<'_>, now: Instant, out: &mut Output)`: a stream engine leaves a partial frame in `Input::Stream`.
 * `fn on_eof(&mut self, out: &mut Output)`: the peer closed a stream transport.
+* `fn on_broken(&mut self, out: &mut Output)`: the transport failed or was cut off, so a body that only a close would end is not complete. The default calls `on_eof`.
 * `fn on_tick(&mut self, now: Instant, out: &mut Output)`
 * `fn next_deadline(&self) -> Option<Instant>`
 * `fn close(&mut self, out: &mut Output)`
@@ -253,12 +254,16 @@ Under `http1`. One exchange at a time.
 
 Never emits `Event::Informational`. A response head over 64 KiB is an error. Bytes after a complete response close the connection.
 
+A response that arrives while the request body is still being sent is read then. Once it is complete the rest of the body is not taken and the connection closes. A body that ends short of its `Content-Length` ends the exchange in `Event::Reset(Error::Protocol)`.
+
 ### `h2::Engine`
 
 Under `http2`.
 
 * `pub fn new() -> Engine`
 * `pub fn keep_alive(self, interval: Duration, timeout: Duration) -> Engine`: PING after `interval` with nothing read while an exchange is open. With no PONG within `timeout`, every open exchange gets `Event::Reset(Error::Timeout)` and the connection closes.
+
+The engine refuses server push. It lets the server send 4 MiB on a stream and 1 GiB on the connection before `consumed` gives the room back.
 
 `next_deadline` is `None` without keep-alive or with no exchange open. Otherwise it is the next PING or the PONG deadline.
 

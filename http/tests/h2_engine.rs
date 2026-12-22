@@ -320,13 +320,14 @@ fn post_body_reaches_the_server() {
 
 #[test]
 fn large_body_waits_for_consumed() {
-  const SIZE: usize = 200_000;
+  const WINDOW: usize = 4 << 20;
+  const SIZE: usize = 3 * WINDOW;
   static BIG: [u8; SIZE] = [7; SIZE];
   let mut h = Harness::new(None, respond_with(&BIG));
   let id = h.open(Method::GET, "/", &[]).unwrap();
   h.pump();
   let first = h.data_len(id);
-  assert_eq!(first, 65_535, "initial window");
+  assert_eq!(first, WINDOW, "initial window");
   let mut total = first;
   let mut released = 0;
   for _ in 0..16 {

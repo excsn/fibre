@@ -20,6 +20,10 @@ use crate::Error;
 use crate::engine::{self, Capacity, ConnEvent, Event, ExchangeId, Input, NetAction, OpenError, Output, RequestHead, ResponseHead};
 
 const MAX_ROUNDS: usize = 64;
+/// Response bytes the server may send on one stream ahead of the caller reading them. A download goes no faster than this per round trip.
+const STREAM_WINDOW: u32 = 4 << 20;
+/// The same for the whole connection. Bodies nobody reads would use up a smaller one and stop every other stream, so the stream windows do the limiting.
+const CONNECTION_WINDOW: u32 = 1 << 30;
 
 struct Exchange {
   flag: Arc<Flag>,
@@ -52,7 +56,13 @@ pub struct Engine {
 impl Engine {
   pub fn new() -> Self {
     let io = MemIo::default();
-    let handshake: Handshake = Box::pin(Builder::new().handshake::<MemIo, Bytes>(io.clone()));
+    let handshake: Handshake = Box::pin(
+      Builder::new()
+        .enable_push(false)
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .handshake::<MemIo, Bytes>(io.clone()),
+    );
     Self {
       io,
       handshake: Some(handshake),

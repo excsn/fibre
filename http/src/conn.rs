@@ -188,6 +188,13 @@ impl State {
     if self.io.is_datagram() {
       return self.turn_datagrams(now);
     }
+    self.read_in(now);
+    self.flush_now();
+    Interest { read: true, write: !self.wire.is_empty() && !self.writing }
+  }
+
+  /// Hands the engine what the stream holds, up to `TURN_READ`.
+  fn read_in(&mut self, now: Instant) {
     let mut taken = 0;
     let mut got = false;
     while taken < TURN_READ && !self.closed {
@@ -226,8 +233,20 @@ impl State {
       self.engine.on_input(Input::Stream(&mut self.input), now, &mut self.out);
       self.apply();
     }
-    self.flush_now();
-    Interest { read: true, write: !self.wire.is_empty() && !self.writing }
+  }
+
+  /// The socket takes no more. A peer that answered and closed left its answer to be read first.
+  fn write_failed(&mut self, e: std::io::Error) {
+    self.pending.clear();
+    self.wire.clear();
+    if !self.io.is_datagram() {
+      let now = Instant::now();
+      self.read_in(now);
+      while self.more {
+        self.read_in(now);
+      }
+    }
+    self.broken(e);
   }
 
   /// Hands the engine each datagram waiting on the socket. A datagram engine sends its output from every call, so nothing is deferred to here.
@@ -345,9 +364,27 @@ impl State {
     }
   }
 
-  fn flushed(&mut self, _id: ExchangeId) -> Option<()> {
+  fn flushed(&mut self, id: ExchangeId) -> Option<()> {
     self.flush_now();
-    (self.wire.is_empty() || self.writing || self.closed).then_some(())
+    (self.wire.is_empty() || self.writing || self.closed || self.answered(id)).then_some(())
+  }
+
+  /// Whether the request body has nowhere to go any more: `Ok` when there is an answer to read, `Err` when the connection ended without one.
+  fn body_over(&mut self, id: ExchangeId, proto: Proto) -> Option<Result<(), Error>> {
+    if self.closed {
+      let answer = self.slots.get(&id).is_some_and(|s| s.events.iter().any(|e| matches!(e, Event::Head(_))));
+      return Some(if answer { Ok(()) } else { Err(self.closed_error()) });
+    }
+    if !self.answered(id) {
+      return None;
+    }
+    if proto == Proto::H1 && !self.wire.is_empty() {
+      // What is left of this body would come before the next request.
+      self.engine.close(&mut self.out);
+      self.apply();
+      self.wire.clear();
+    }
+    Some(Ok(()))
   }
 
   fn wake_any(&mut self) {
@@ -543,7 +580,7 @@ impl Conn {
     st.writing = false;
     match written {
       Err(e) => {
-        st.broken(e);
+        st.write_failed(e);
         self.note(st);
         false
       }
@@ -606,79 +643,80 @@ impl Conn {
     r
   }
 
-  fn offer(&self, st: &mut State, id: ExchangeId, data: &Bytes, end: bool, off: &mut usize) -> Result<(), Error> {
-    if st.closed {
-      return Err(st.closed_error());
-    }
-    let n = st.engine.send_body(id, data.slice(*off..), end, &mut st.out);
-    *off += n;
+  fn offer(&self, st: &mut State, id: ExchangeId, data: &Bytes, end: bool, off: &mut usize) {
+    *off += st.engine.send_body(id, data.slice(*off..), end, &mut st.out);
     st.apply();
     st.flush_now();
     self.note(st);
-    Ok(())
   }
 
-  /// Sends `data` as the next piece of the request body; `end` marks the last piece. Stops early, without error, once the response has arrived while the engine takes no more: the caller reads the response next.
-  pub(crate) fn send_body_sync(&self, id: ExchangeId, data: Bytes, end: bool, deadline: Option<Instant>) -> Result<(), Error> {
+  fn body_over(&self, st: &mut State, id: ExchangeId) -> Result<bool, Error> {
+    let over = st.body_over(id, self.proto).transpose()?.is_some();
+    self.note(st);
+    Ok(over)
+  }
+
+  /// Sends `data` as the next piece of the request body; `end` marks the last piece. Returns whether the server may want more. It does not once it has answered in full, whatever is left of the body: the caller reads the response next.
+  pub(crate) fn send_body_sync(&self, id: ExchangeId, data: Bytes, end: bool, deadline: Option<Instant>) -> Result<bool, Error> {
     let mut off = 0;
     let mut first = true;
     loop {
       if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(Error::Timeout);
       }
-      let (unflushed, answered) = {
-        let mut st = self.st.lock();
-        let before = off;
-        if first || off < data.len() {
-          self.offer(&mut st, id, &data, end, &mut off)?;
-          first = false;
-        }
-        let stalled = off < data.len() && off == before;
-        self.release(st);
-        let st = self.st.lock();
-        (!(st.wire.is_empty() || st.writing || st.closed), stalled && st.answered(id))
-      };
-      if answered {
-        return Ok(());
+      let mut st = self.st.lock();
+      if first && !end && !st.leader {
+        // A server that keeps reading never stalls this body, so its answer has to be looked for.
+        st.turn();
       }
-      if off == data.len() && !unflushed {
-        return Ok(());
+      if self.body_over(&mut st, id)? {
+        return Ok(false);
       }
+      if first || off < data.len() {
+        self.offer(&mut st, id, &data, end, &mut off);
+        first = false;
+      }
+      self.release(st);
+      let st = self.st.lock();
+      let flushed = st.wire.is_empty() || st.writing || st.closed;
+      drop(st);
       if off < data.len() {
         self.drive_sync(id, deadline, State::writable_or_done)?;
+      } else if flushed {
+        return Ok(true);
       } else {
         self.drive_sync(id, deadline, State::flushed)?;
       }
     }
   }
 
-  pub(crate) async fn send_body_async(&self, id: ExchangeId, data: Bytes, end: bool, deadline: Option<Instant>) -> Result<(), Error> {
+  pub(crate) async fn send_body_async(&self, id: ExchangeId, data: Bytes, end: bool, deadline: Option<Instant>) -> Result<bool, Error> {
     let mut off = 0;
     let mut first = true;
     loop {
       if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(Error::Timeout);
       }
-      let (unflushed, answered) = {
-        let mut st = self.st.lock_async().await;
-        let before = off;
-        if first || off < data.len() {
-          self.offer(&mut st, id, &data, end, &mut off)?;
-          first = false;
-        }
-        let stalled = off < data.len() && off == before;
-        self.release_async(st).await;
-        let st = self.st.lock_async().await;
-        (!(st.wire.is_empty() || st.writing || st.closed), stalled && st.answered(id))
-      };
-      if answered {
-        return Ok(());
+      let mut st = self.st.lock_async().await;
+      if first && !end && !st.leader {
+        // A server that keeps reading never stalls this body, so its answer has to be looked for.
+        st.turn();
       }
-      if off == data.len() && !unflushed {
-        return Ok(());
+      if self.body_over(&mut st, id)? {
+        return Ok(false);
       }
+      if first || off < data.len() {
+        self.offer(&mut st, id, &data, end, &mut off);
+        first = false;
+      }
+      self.release_async(st).await;
+      let st = self.st.lock_async().await;
+      let flushed = st.wire.is_empty() || st.writing || st.closed;
+      drop(st);
       if off < data.len() {
         self.drive_async(id, deadline, State::writable_or_done).await?;
+      } else if flushed {
+        return Ok(true);
       } else {
         self.drive_async(id, deadline, State::flushed).await?;
       }
