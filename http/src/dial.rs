@@ -1,6 +1,8 @@
 //! Opening a connection: resolve, connect, TLS and the engine the handshake agreed on.
 
+use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -176,6 +178,93 @@ pub(crate) fn dial_sync(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -
     }
   }
   finish(dialer, key, io, Registration::default())
+}
+
+/// A connection being opened one step at a time by callers that do not wait for it.
+pub(crate) struct Opening {
+  step: Option<Step>,
+  dialer: Dialer,
+  key: Key,
+  deadline: Instant,
+}
+
+enum Step {
+  Connecting(TcpStream),
+  Handshaking(Io),
+}
+
+impl Opening {
+  /// Starts connecting to the address `peer` is connected to, which needs no lookup.
+  pub(crate) fn start(dialer: &Dialer, key: &Key, peer: RawFd) -> io::Result<Self> {
+    let deadline = Instant::now() + dialer.connect_cap();
+    Ok(Self { step: Some(Step::Connecting(connect_beside(peer)?)), dialer: dialer.clone(), key: key.clone(), deadline })
+  }
+
+  /// Does what can be done without waiting. `None` while the connection is not open yet.
+  pub(crate) fn advance(&mut self) -> Result<Option<Arc<Conn>>, Error> {
+    if Instant::now() >= self.deadline {
+      return Err(Error::Timeout);
+    }
+    loop {
+      match self.step.take() {
+        Some(Step::Connecting(sock)) => {
+          if !writable(sock.as_raw_fd())? {
+            self.step = Some(Step::Connecting(sock));
+            return Ok(None);
+          }
+          if let Some(e) = sock.take_error()? {
+            return Err(e.into());
+          }
+          self.step = Some(Step::Handshaking(transport(&self.dialer, &self.key, sock)?));
+        }
+        Some(Step::Handshaking(mut io)) => {
+          if io.handshake().map_err(|e| Error::Tls(e.to_string()))?.is_some() {
+            self.step = Some(Step::Handshaking(io));
+            return Ok(None);
+          }
+          return finish(&self.dialer, &self.key, io, Registration::default()).map(Some);
+        }
+        None => return Err(Error::Closed),
+      }
+    }
+  }
+}
+
+fn writable(fd: RawFd) -> io::Result<bool> {
+  let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+  // SAFETY: `pfd` is one valid pollfd.
+  match unsafe { libc::poll(&mut pfd, 1, 0) } {
+    0 => Ok(false),
+    n if n > 0 => Ok(true),
+    _ => match io::Error::last_os_error() {
+      e if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+      e => Err(e),
+    },
+  }
+}
+
+/// A non-blocking socket connecting to the peer of the connected socket `peer`.
+fn connect_beside(peer: RawFd) -> io::Result<TcpStream> {
+  let check = |r: libc::c_int| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
+  // SAFETY: `addr` and `len` are valid for getpeername to fill and hold the address connect reads. `sock` owns the new descriptor.
+  unsafe {
+    let mut addr: libc::sockaddr_storage = std::mem::zeroed();
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    check(libc::getpeername(peer, (&raw mut addr).cast(), &mut len))?;
+    let sock = TcpStream::from_raw_fd(check(libc::socket(addr.ss_family.into(), libc::SOCK_STREAM, 0))?);
+    let fd = sock.as_raw_fd();
+    check(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+    #[cfg(target_vendor = "apple")]
+    {
+      let on: libc::c_int = 1;
+      check(libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const on).cast(), size_of::<libc::c_int>() as libc::socklen_t))?;
+    }
+    sock.set_nonblocking(true)?;
+    match check(libc::connect(fd, (&raw const addr).cast(), len)) {
+      Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => Err(e),
+      _ => Ok(sock),
+    }
+  }
 }
 
 /// The addresses for `host`, through hickory when that feature is on and the OS resolver on tokio's blocking pool otherwise.

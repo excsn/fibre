@@ -430,6 +430,13 @@ impl Conn {
     self.max.store(max, Ordering::Release);
   }
 
+  pub(crate) fn fd(&self) -> Option<std::os::fd::RawFd> {
+    match self.waitable {
+      Waitable::Fd(fd) => Some(fd),
+      _ => None,
+    }
+  }
+
   /// Whether an HTTP/2 connection can take another exchange now. A stale answer only costs a retry, since `open` checks again.
   pub(crate) fn has_room(&self) -> bool {
     !self.is_closed() && self.open.load(Ordering::Acquire) < self.max.load(Ordering::Acquire)

@@ -392,7 +392,7 @@ fn blocking_callers(client: &SyncClient, url: &str, threads: usize, rounds: usiz
 fn h2c_blocking_callers_past_eight_spread_over_connections() {
   let s = h2c::server();
   let client = SyncClient::builder().http2_prior_knowledge().build_sync().unwrap();
-  blocking_callers(&client, &url(s.addr, "/slow"), 32, 3);
+  blocking_callers(&client, &url(s.addr, "/slow"), 32, 6);
   assert_eq!(s.accepted.load(Ordering::SeqCst), 4);
 }
 
@@ -429,6 +429,76 @@ fn h2c_blocking_callers_keep_their_connection_when_another_cannot_open() {
   assert_eq!(client.get(url(addr, "/")).send().unwrap().text().unwrap(), "hello");
   blocking_callers(&client, &url(addr, "/slow"), 32, 3);
   assert_eq!(pool.connections_opened(), 1);
+}
+
+fn answered_while_the_second_connection_stalls(max_streams: Option<u32>) -> usize {
+  let (s, accepted) = tls::h2_server_stalling_second(max_streams);
+  let pool = Pool::default();
+  let client = SyncClient::builder().pool(&pool).add_root_certificate(s.root.clone()).timeout(Duration::from_secs(3)).build_sync().unwrap();
+  let base = format!("https://localhost:{}", s.addr.port());
+  assert_eq!(client.get(format!("{base}/")).send().unwrap().text().unwrap(), "hello");
+  let caller = |_| {
+    let (client, url) = (client.clone(), format!("{base}/slow"));
+    std::thread::spawn(move || client.get(url).send().and_then(|r| r.text()))
+  };
+  let mut callers: Vec<_> = (0..10).map(caller).collect();
+  let until = Instant::now() + Duration::from_secs(2);
+  while accepted.load(Ordering::SeqCst) < 2 {
+    assert!(Instant::now() < until, "no extra connection");
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  callers.extend((0..22).map(caller));
+  let results: Vec<_> = callers.into_iter().map(|c| c.join().unwrap()).collect();
+  assert!(results.iter().all(|r| r.as_deref() == Ok("hello")), "{results:?}");
+  pool.connections_opened()
+}
+
+#[test]
+fn tls_blocking_callers_are_answered_while_an_extra_connection_stalls() {
+  assert_eq!(answered_while_the_second_connection_stalls(None), 1);
+}
+
+#[test]
+fn tls_blocking_callers_past_the_stream_limit_connect_while_an_extra_connection_stalls() {
+  assert!(answered_while_the_second_connection_stalls(Some(12)) > 1);
+}
+
+#[test]
+fn tls_a_stalled_extra_connection_gives_its_place_back_at_the_connect_timeout() {
+  let (s, accepted) = tls::h2_server_stalling_second(Some(12));
+  let pool = Pool::builder().max_per_host(2).build();
+  let client = SyncClient::builder()
+    .pool(&pool)
+    .add_root_certificate(s.root.clone())
+    .connect_timeout(Duration::from_millis(300))
+    .timeout(Duration::from_secs(3))
+    .build_sync()
+    .unwrap();
+  let base = format!("https://localhost:{}", s.addr.port());
+  assert_eq!(client.get(format!("{base}/")).send().unwrap().text().unwrap(), "hello");
+  let held: Vec<_> = (0..12)
+    .map(|_| {
+      let (client, url) = (client.clone(), format!("{base}/hold"));
+      std::thread::spawn(move || client.get(url).send().is_ok())
+    })
+    .collect();
+  let until = Instant::now() + Duration::from_secs(2);
+  while accepted.load(Ordering::SeqCst) < 2 {
+    assert!(Instant::now() < until, "no extra connection");
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  std::thread::sleep(Duration::from_millis(100));
+  let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+  let task = {
+    let (client, url) = (client.clone().to_async(), format!("{base}/"));
+    rt.spawn(async move { client.get(url).send().await?.text().await })
+  };
+  assert_eq!(client.get(format!("{base}/")).send().and_then(|r| r.text()).as_deref(), Ok("hello"));
+  assert_eq!(rt.block_on(task).unwrap().as_deref(), Ok("hello"));
+  assert_eq!(pool.connections_opened(), 2);
+  for h in held {
+    assert!(!h.join().unwrap());
+  }
 }
 
 #[test]
@@ -708,6 +778,40 @@ mod tls {
       });
     });
     TlsServer { addr, root }
+  }
+
+  /// A server that holds its second connection without answering the handshake and serves HTTP/2 on the rest. Counts the connections accepted.
+  pub fn h2_server_stalling_second(max_streams: Option<u32>) -> (TlsServer, Arc<AtomicUsize>) {
+    let (config, root) = config(&[b"h2"]);
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    std::thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+      rt.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let mut held = None;
+        for n in 0.. {
+          let (sock, _) = listener.accept().await.unwrap();
+          count.fetch_add(1, Ordering::SeqCst);
+          if n == 1 {
+            held = Some(sock);
+            continue;
+          }
+          let acceptor = acceptor.clone();
+          tokio::spawn(async move {
+            if let Ok(tls) = acceptor.accept(sock).await {
+              h2c::serve_limited(tls, max_streams).await;
+            }
+          });
+        }
+        drop(held);
+      });
+    });
+    (TlsServer { addr, root }, accepted)
   }
 
   async fn serve_h1_async<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(io: T) {

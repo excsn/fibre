@@ -187,6 +187,33 @@ fn https_goes_through_a_connect_tunnel() {
   assert!(header(headers, "user-agent").is_some());
 }
 
+#[test]
+fn blocking_callers_through_a_tunnel_share_one_connection() {
+  let (tls, root) = tls_server();
+  let (tunnel, _) = tunnel_proxy(None);
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+  let count = accepted.clone();
+  std::thread::spawn(move || {
+    for down in listener.incoming() {
+      count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      let down = down.unwrap();
+      let up = TcpStream::connect(tunnel).unwrap();
+      for (mut from, mut to) in [(down.try_clone().unwrap(), up.try_clone().unwrap()), (up, down)] {
+        std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+      }
+    }
+  });
+  let proxy = Proxy::parse(&format!("http://{addr}")).unwrap();
+  let client = SyncClient::builder().proxy(proxy).add_root_certificate(root).build_sync().unwrap();
+  let unread: Vec<_> = (0..20).map(|_| client.get(format!("https://localhost:{}/", tls.port())).send().unwrap()).collect();
+  for r in unread {
+    assert_eq!(r.text().unwrap(), "hello");
+  }
+  assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_async_client_tunnels_too() {
   let (tls, root) = tls_server();
