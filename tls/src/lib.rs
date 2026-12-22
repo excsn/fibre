@@ -2,8 +2,8 @@
 //! RFC 10024, as a rustls group on ring: ring's X25519 beside
 //! libcrux's ML-KEM-768.
 //!
-//! [`crypto_provider`] is rustls' ring provider with the group offered first and X25519 second.
-//! [`classical_crypto_provider`] is rustls' ring provider with X25519 offered first.
+//! [`crypto_provider`] is rustls' ring provider with the group offered first, secp384r1 second and X25519 third.
+//! [`classical_crypto_provider`] is rustls' ring provider with secp384r1 offered first and X25519 second.
 
 use std::sync::{Arc, LazyLock};
 
@@ -14,9 +14,10 @@ mod kx;
 
 pub use kx::X25519MLKEM768;
 
-/// [`classical_crypto_provider`] with [`X25519MLKEM768`] in front: the hybrid, then X25519, then ring's other groups in ring's order.
+/// [`classical_crypto_provider`] with [`X25519MLKEM768`] in front: the hybrid, secp384r1, X25519, then ring's other groups in ring's order.
 ///
-/// A client on it sends an X25519 share beside the hybrid share, so a server without the hybrid that has X25519 agrees it with no HelloRetryRequest.
+/// A client on it sends a secp384r1 share beside the hybrid share, so a server without the hybrid that has P-384 agrees it with no HelloRetryRequest.
+/// A server with neither answers with one.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
   static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
     let mut provider = classical(rustls::crypto::ring::default_provider());
@@ -26,18 +27,18 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
   PROVIDER.clone()
 }
 
-/// rustls' ring provider without [`X25519MLKEM768`]: X25519 first, then ring's other groups in ring's order.
+/// rustls' ring provider without [`X25519MLKEM768`]: secp384r1, X25519, then ring's other groups in ring's order.
 ///
-/// A client on it sends a share for its first group only.
-/// rustls 0.23.48 lists secp384r1 before X25519, so as shipped a server without P-384 would answer with a HelloRetryRequest.
+/// A client on it sends a share for secp384r1 only, so a server without P-384 answers with a HelloRetryRequest.
 pub fn classical_crypto_provider() -> Arc<CryptoProvider> {
   static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| Arc::new(classical(rustls::crypto::ring::default_provider())));
   PROVIDER.clone()
 }
 
 fn classical(mut provider: CryptoProvider) -> CryptoProvider {
-  provider.kx_groups.retain(|group| group.name() != NamedGroup::X25519);
-  provider.kx_groups.insert(0, rustls::crypto::ring::kx_group::X25519);
+  use rustls::crypto::ring::kx_group::{SECP384R1, X25519};
+  provider.kx_groups.retain(|group| !matches!(group.name(), NamedGroup::secp384r1 | NamedGroup::X25519));
+  provider.kx_groups.splice(0..0, [SECP384R1, X25519]);
   provider
 }
 
@@ -49,10 +50,10 @@ mod tests {
 
   use super::*;
 
-  /// ring's provider with its groups in the order rustls 0.23.48 ships them.
-  fn ring_as_in_rustls_0_23_48() -> CryptoProvider {
+  /// ring's provider with its groups in the order rustls 0.23.46 ships them.
+  fn ring_as_in_rustls_0_23_46() -> CryptoProvider {
     use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
-    CryptoProvider { kx_groups: vec![SECP384R1, X25519, SECP256R1], ..rustls::crypto::ring::default_provider() }
+    CryptoProvider { kx_groups: vec![X25519, SECP256R1, SECP384R1], ..rustls::crypto::ring::default_provider() }
   }
 
   fn names(provider: &CryptoProvider) -> Vec<NamedGroup> {
@@ -102,18 +103,18 @@ mod tests {
   }
 
   #[test]
-  fn the_classical_provider_agrees_x25519_without_a_hello_retry_when_ring_lists_p384_first() {
-    for server in [&[X25519][..], &[X25519, secp256r1]] {
-      assert_eq!(handshake(ring_as_in_rustls_0_23_48(), server), (Some(X25519), Some(FullWithHelloRetryRequest)));
-      assert_eq!(handshake(classical(ring_as_in_rustls_0_23_48()), server), (Some(X25519), Some(Full)));
+  fn both_providers_agree_p384_without_a_hello_retry() {
+    let server = [X25519, secp256r1, secp384r1];
+    for client in [crypto_provider(), classical_crypto_provider()] {
+      assert_eq!(handshake((*client).clone(), &server), (Some(secp384r1), Some(Full)));
     }
   }
 
   #[test]
-  fn the_classical_provider_agrees_x25519_with_a_p384_server_when_ring_lists_p384_first() {
-    let server = [X25519, secp256r1, secp384r1];
-    assert_eq!(handshake(ring_as_in_rustls_0_23_48(), &server), (Some(secp384r1), Some(Full)));
-    assert_eq!(handshake(classical(ring_as_in_rustls_0_23_48()), &server), (Some(X25519), Some(Full)));
+  fn both_providers_agree_x25519_after_a_hello_retry_with_a_server_without_p384() {
+    for client in [crypto_provider(), classical_crypto_provider()] {
+      assert_eq!(handshake((*client).clone(), &[X25519, secp256r1]), (Some(X25519), Some(FullWithHelloRetryRequest)));
+    }
   }
 
   #[test]
@@ -124,22 +125,13 @@ mod tests {
   }
 
   #[test]
-  fn the_provider_offers_x25519_right_after_the_hybrid_then_the_other_ring_groups() {
-    let names: Vec<NamedGroup> = crypto_provider().kx_groups.iter().map(|group| group.name()).collect();
-    let others: Vec<NamedGroup> = rustls::crypto::ring::default_provider()
-      .kx_groups
-      .iter()
-      .map(|group| group.name())
-      .filter(|name| *name != NamedGroup::X25519)
-      .collect();
-    assert_eq!(names[..2], [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
-    assert_eq!(names[2..], others[..]);
+  fn the_provider_offers_the_hybrid_then_p384_then_x25519() {
+    assert_eq!(names(&crypto_provider()), [NamedGroup::X25519MLKEM768, secp384r1, X25519, secp256r1]);
   }
 
   #[test]
-  fn the_classical_provider_offers_x25519_first_then_the_other_ring_groups() {
-    let others: Vec<NamedGroup> = names(&rustls::crypto::ring::default_provider()).into_iter().filter(|name| *name != X25519).collect();
-    assert_eq!(names(&classical_crypto_provider()), [&[X25519][..], &others].concat());
-    assert_eq!(names(&classical(ring_as_in_rustls_0_23_48())), [X25519, secp384r1, secp256r1]);
+  fn the_classical_provider_offers_p384_then_x25519_whatever_order_ring_lists() {
+    assert_eq!(names(&classical_crypto_provider()), [secp384r1, X25519, secp256r1]);
+    assert_eq!(names(&classical(ring_as_in_rustls_0_23_46())), [secp384r1, X25519, secp256r1]);
   }
 }

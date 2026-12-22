@@ -122,7 +122,7 @@ impl TlsConfig {
     self
   }
 
-  /// Whether the hybrid post-quantum key exchange X25519MLKEM768 is preferred, on by default. Off, X25519 is preferred. Both offer the classical groups to a client that has no hybrid.
+  /// Whether the hybrid post-quantum key exchange X25519MLKEM768 is preferred, on by default. Off, P-384 is preferred, then X25519. Both offer the classical groups to a client that has no hybrid.
   pub fn post_quantum(mut self, on: bool) -> Self {
     self.post_quantum = on;
     self

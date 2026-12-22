@@ -7,8 +7,8 @@ fibre_tls adds X25519MLKEM768 to rustls's ring provider. It is the hybrid key ex
 ## Why Fibre TLS
 
 - **Post-quantum on ring.** rustls ships X25519MLKEM768 only on aws-lc-rs. fibre_tls gives a ring build the same group without pulling in a C toolchain.
-- **No extra round trip.** A client sends an X25519 share beside the hybrid share. A server without the hybrid agrees X25519 straight away instead of answering with a HelloRetryRequest.
-- **X25519 first on every rustls version.** rustls 0.23.48 moved secp384r1 ahead of X25519 in ring's list. Both providers here put X25519 back in front, so a server without P-384 still needs no HelloRetryRequest.
+- **P-384 when there is no hybrid.** A client sends a secp384r1 share beside the hybrid share. A server without the hybrid that has P-384 agrees it straight away instead of answering with a HelloRetryRequest.
+- **One order on every rustls version.** The hybrid, then secp384r1, then X25519, whatever order ring's own list has. A server with neither the hybrid nor P-384 agrees X25519 after a HelloRetryRequest.
 - **Secrets wiped.** The ML-KEM decapsulation key is zeroed on drop. Key generation, encapsulation and decapsulation run under a stack scrub, because libcrux leaves keys and shared secrets in dead stack frames.
 - **Client and server.** The same group works on both sides of a TLS 1.3 handshake.
 
@@ -32,7 +32,7 @@ let config = rustls::ClientConfig::builder_with_provider(fibre_tls::crypto_provi
 ## Limits
 
 - TLS 1.3 only. Under TLS 1.2 the group is skipped and the provider's classical groups are used.
-- The hybrid share makes a ClientHello about 1,450 bytes, against about 230 with X25519 alone.
+- The hybrid share makes a ClientHello about 1,515 bytes, against about 295 without it.
 - Only the ring provider. An aws-lc-rs build already has the group from rustls.
 
 ## More

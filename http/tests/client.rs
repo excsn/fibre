@@ -1107,30 +1107,30 @@ async fn tls_agrees_x25519mlkem768_with_a_server_that_offers_it_async() {
 }
 
 #[test]
-fn tls_agrees_x25519_with_a_server_without_the_hybrid_in_one_client_hello() {
+fn tls_agrees_x25519_after_a_hello_retry_with_a_server_that_has_neither_the_hybrid_nor_p384() {
   use rustls::NamedGroup::{X25519, secp256r1};
   let h = handshake_with(&[X25519, secp256r1], true);
-  assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
+  assert_eq!((h.group, h.client_hellos), (Some(X25519), 2));
 }
 
 #[test]
-fn tls_agrees_x25519_with_a_server_that_has_p384_but_no_hybrid_in_one_client_hello() {
+fn tls_agrees_p384_with_a_server_that_has_it_but_no_hybrid_in_one_client_hello() {
   use rustls::NamedGroup::{X25519, secp256r1, secp384r1};
   let h = handshake_with(&[secp384r1, secp256r1, X25519], true);
-  assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
+  assert_eq!((h.group, h.client_hellos), (Some(secp384r1), 1));
 }
 
 #[test]
-fn tls_with_post_quantum_off_agrees_x25519_with_a_server_that_offers_the_hybrid() {
+fn tls_with_post_quantum_off_agrees_p384_with_a_server_that_offers_the_hybrid() {
   use rustls::NamedGroup::{X25519, X25519MLKEM768, secp384r1};
   let h = handshake_with(&[X25519MLKEM768, secp384r1, X25519], false);
-  assert_eq!((h.group, h.client_hellos), (Some(X25519), 1));
+  assert_eq!((h.group, h.client_hellos), (Some(secp384r1), 1));
 }
 
 #[test]
 fn the_reporting_server_counts_the_second_client_hello_after_a_hello_retry() {
-  let h = handshake_with(&[rustls::NamedGroup::secp384r1], true);
-  assert_eq!((h.group, h.client_hellos), (Some(rustls::NamedGroup::secp384r1), 2));
+  let h = handshake_with(&[rustls::NamedGroup::secp256r1], true);
+  assert_eq!((h.group, h.client_hellos), (Some(rustls::NamedGroup::secp256r1), 2));
 }
 
 #[test]

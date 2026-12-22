@@ -19,7 +19,7 @@ How to give a rustls client or server the hybrid post-quantum key exchange X2551
 * **X25519MLKEM768**: a hybrid group that runs X25519 and ML-KEM-768 together and joins both secrets. An attacker has to break both.
 * **ML-KEM-768**: the NIST post-quantum key encapsulation mechanism from FIPS 203. fibre_tls takes it from libcrux.
 * **Key share**: the public value a client sends for a group in its ClientHello. The hybrid share is 1,216 bytes.
-* **X25519 share beside the hybrid**: the client also sends a plain X25519 share, so a server without the hybrid can agree X25519 straight away.
+* **secp384r1 share beside the hybrid**: the client also sends a P-384 share, so a server without the hybrid can agree P-384 straight away.
 * **HelloRetryRequest**: a server's reply when the client sent no share for any group the server accepts. It costs a round trip.
 * **Crypto provider**: rustls's bundle of algorithms, a `CryptoProvider`. Its `kx_groups` list is the order the client offers groups in.
 * **Stack scrub**: overwriting the stack an operation used after it returns, so secrets left in dead frames do not survive.
@@ -66,7 +66,7 @@ fn server_config(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static
 }
 ```
 
-A server on this provider agrees X25519MLKEM768 with a client that offers it and falls back to X25519 or ring's other groups with one that does not.
+A server on this provider agrees X25519MLKEM768 with a client that offers it and falls back to secp384r1, X25519 or ring's other groups with one that does not.
 
 ## Choosing a Provider
 
@@ -79,8 +79,8 @@ let classical = fibre_tls::classical_crypto_provider();
 
 | Provider | Groups, in the order offered |
 |---|---|
-| `crypto_provider()` | X25519MLKEM768, X25519, then ring's other groups |
-| `classical_crypto_provider()` | X25519, then ring's other groups |
+| `crypto_provider()` | X25519MLKEM768, secp384r1, X25519, then ring's other groups |
+| `classical_crypto_provider()` | secp384r1, X25519, then ring's other groups |
 
 Use `crypto_provider()` by default. Use `classical_crypto_provider()` where post-quantum is switched off, such as behind a setting:
 
@@ -89,7 +89,7 @@ let provider = if post_quantum { fibre_tls::crypto_provider() } else { fibre_tls
 let builder = rustls::ClientConfig::builder_with_provider(provider);
 ```
 
-Pick `classical_crypto_provider()` over `rustls::crypto::ring::default_provider()`. From rustls 0.23.48 ring's default lists secp384r1 first. A client sends a share for its first group only, so a server without P-384 answers with a HelloRetryRequest.
+Pick `classical_crypto_provider()` over `rustls::crypto::ring::default_provider()`. It keeps secp384r1 first and X25519 second on every rustls version, while ring's default order changed in rustls 0.23.48. A client sends a share for secp384r1 only, so a server without P-384 answers with a HelloRetryRequest.
 
 ## Adding the Group to Your Own Provider
 
@@ -103,7 +103,7 @@ provider.kx_groups.insert(0, fibre_tls::X25519MLKEM768);
 let provider = Arc::new(provider);
 ```
 
-Keep X25519 somewhere in the list. A client sends its X25519 share beside the hybrid only when X25519 is one of its groups.
+Keep classical groups in the list for servers without the hybrid. By default a client sends a share for the first of them beside the hybrid.
 
 ## Checking the Agreed Group
 

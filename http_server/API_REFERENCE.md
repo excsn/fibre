@@ -164,7 +164,7 @@ A certificate chain, its private key and the leaf's DNS names. `Clone`.
 * `pub fn new(identity: Identity) -> TlsConfig`
 * `pub fn from_resolver(resolver: Arc<dyn CertResolver>) -> TlsConfig`: asks `resolver` at every handshake. Identities added with `add` answer when it returns `None`.
 * `pub fn add(self, identity: Identity) -> TlsConfig`
-* `pub fn post_quantum(self, on: bool) -> TlsConfig`: default on, which prefers X25519MLKEM768. Off prefers X25519.
+* `pub fn post_quantum(self, on: bool) -> TlsConfig`: default on, which prefers X25519MLKEM768. Off prefers P-384, then X25519.
 * `pub fn identities(&self) -> &[Identity]`: those given to `new` and `add`.
 * `pub fn select(&self, server_name: Option<&str>) -> Option<Identity>`: the resolver's answer, else the first identity covering `server_name`, else the first identity. `None` fails the handshake.
 

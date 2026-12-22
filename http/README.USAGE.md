@@ -320,7 +320,7 @@ let native = fibre_http::SyncClient::builder().use_native_tls().build_sync()?; /
 
 rustls with the ring provider and the bundled Mozilla roots is the default. `native-roots` adds the OS root store to rustls. `native-tls` uses Security.framework, SChannel or OpenSSL.
 
-rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, with an X25519 share beside it. A server with the hybrid agrees it. A server without it agrees X25519 in the same round trip. `post_quantum(false)` offers X25519 first instead, for TCP and HTTP/3 alike:
+rustls offers the hybrid post-quantum key exchange X25519MLKEM768 first, with a P-384 share beside it. A server with the hybrid agrees it. A server without it agrees P-384 in the same round trip or X25519 after one more. `post_quantum(false)` offers P-384 first instead, for TCP and HTTP/3 alike:
 
 ```rust
 let classical = fibre_http::SyncClient::builder().post_quantum(false).build_sync()?;

@@ -253,7 +253,7 @@ println!("{:?}", other.names());
 let tls = TlsConfig::new(main).add(other);
 ```
 
-X25519MLKEM768 is preferred by default. Turn it off to prefer X25519:
+X25519MLKEM768 is preferred by default. Turn it off to prefer P-384:
 
 ```rust
 let tls = TlsConfig::new(identity).post_quantum(false);
