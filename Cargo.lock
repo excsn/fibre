@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "cookie_store",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http_core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "http 1.6.0",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http_server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "bytes",
  "fibre",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_tls"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fibre_crypt",
  "libcrux-ml-kem",
