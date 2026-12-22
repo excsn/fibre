@@ -11,7 +11,7 @@ use http::{HeaderMap, Method, StatusCode, Uri, Version};
 use crate::Error;
 use crate::body::{AsyncBody, BodyState, SyncBody, Upload};
 use crate::conn::Proto;
-use crate::dial::Dialer;
+use crate::dial::{Dialer, Tls};
 use crate::engine::{Event, OpenError, RequestHead};
 use crate::pool::{Group, Key, Lease, Pool, Settings};
 use crate::response::Response;
@@ -158,8 +158,8 @@ impl ClientBuilder {
   /// Sends every request through `proxy`, in place of the proxies from the environment.
   pub fn proxy(mut self, proxy: crate::proxy::Proxy) -> Self {
     let mut p = self.proxies.take().unwrap_or_default();
-    p.http = Some(proxy.clone());
-    p.https = Some(proxy);
+    p.http = Some(Ok(proxy.clone()));
+    p.https = Some(Ok(proxy));
     self.proxies = Some(p);
     self
   }
@@ -316,32 +316,40 @@ impl ClientBuilder {
 
   fn inner(self) -> Result<Arc<Inner>, Error> {
     let settings = self.settings();
+    let proxies = self.proxies.clone().unwrap_or_else(crate::proxy::Proxies::from_env);
+    #[allow(unused_mut)]
+    let mut tls = Tls::default();
+    #[allow(unused_mut)]
+    let mut proxy_tls = proxies.uses_tls().then(Tls::default);
     #[cfg(feature = "native-tls")]
-    let native = match self.native_tls {
-      false => None,
-      true => {
+    if self.native_tls {
+      let connector = |alpn: &[&str], identity: Option<&(Vec<u8>, Vec<u8>)>| -> Result<native_tls::TlsConnector, Error> {
         let mut builder = native_tls::TlsConnector::builder();
-        #[allow(unused_mut)]
-        let mut alpn: Vec<&str> = Vec::new();
-        #[cfg(feature = "http2")]
-        alpn.push("h2");
-        #[cfg(feature = "http1")]
-        alpn.push("http/1.1");
-        builder.request_alpns(&alpn);
+        builder.request_alpns(alpn);
         for der in &self.roots {
           builder.add_root_certificate(native_tls::Certificate::from_der(der).map_err(|e| Error::Tls(e.to_string()))?);
         }
         builder.disable_built_in_roots(!self.bundled_roots);
-        if let Some((chain, key)) = &self.identity {
+        if let Some((chain, key)) = identity {
           builder.identity(native_tls::Identity::from_pkcs8(chain, key).map_err(|e| Error::Tls(e.to_string()))?);
         }
-        Some(builder.build().map_err(|e| Error::Tls(e.to_string()))?)
+        builder.build().map_err(|e| Error::Tls(e.to_string()))
+      };
+      let alpn = [
+        #[cfg(feature = "http2")]
+        "h2",
+        #[cfg(feature = "http1")]
+        "http/1.1",
+      ];
+      tls.native = Some(connector(&alpn, self.identity.as_ref())?);
+      if let Some(proxy_tls) = &mut proxy_tls {
+        proxy_tls.native = Some(connector(&["http/1.1"], None)?);
       }
-    };
+    }
     #[cfg(feature = "http3")]
     let h3: Option<crate::dial::H3>;
     #[cfg(feature = "rustls")]
-    let tls = {
+    {
       let mut store = rustls::RootCertStore::empty();
       #[cfg(feature = "webpki-roots")]
       if self.bundled_roots {
@@ -361,6 +369,11 @@ impl ClientBuilder {
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?
         .with_root_certificates(store);
+      if let Some(proxy_tls) = &mut proxy_tls {
+        let mut config = builder.clone().with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        proxy_tls.rustls = Some(Arc::new(config));
+      }
       let mut config = match &self.identity {
         None => builder.with_no_client_auth(),
         Some((chain, key)) => {
@@ -393,22 +406,20 @@ impl ClientBuilder {
         quic.transport_config(Arc::new(transport));
         h3 = Some(crate::dial::H3 { quic, prior_knowledge: self.h3_prior_knowledge, alt_svc: self.h3_alt_svc });
       }
-      Some(Arc::new(config))
-    };
+      tls.rustls = Some(Arc::new(config));
+    }
     #[cfg(all(feature = "http3", feature = "native-tls"))]
-    let h3 = h3.filter(|_| native.is_none());
+    let h3 = h3.filter(|_| tls.native.is_none());
     let pool = self.pool.unwrap_or_default();
     Ok(Arc::new(Inner {
       group: pool.group(settings),
       pool,
       dialer: Dialer {
-        #[cfg(feature = "rustls")]
         tls,
-        #[cfg(feature = "native-tls")]
-        native,
+        proxy_tls,
         h2_prior_knowledge: self.h2_prior_knowledge,
         h2_keep_alive: self.h2_keep_alive_interval.map(|interval| (interval, self.h2_keep_alive_timeout)),
-        proxies: self.proxies.unwrap_or_else(crate::proxy::Proxies::from_env),
+        proxies,
         user_agent: self.user_agent.to_str().unwrap_or(DEFAULT_USER_AGENT).to_owned(),
         connect_timeout: self.connect_timeout,
         #[cfg(feature = "http3")]
@@ -845,8 +856,8 @@ impl Prepared {
       Proto::H3 => Version::HTTP_3,
     };
     let mut headers = self.headers.clone();
-    if let Some(auth) = self.key.forwarded().and_then(|p| p.auth.as_deref()) {
-      if let Ok(v) = HeaderValue::from_str(auth) {
+    if let Some(auth) = self.key.forwarded().and_then(|p| p.authorization()) {
+      if let Ok(v) = HeaderValue::from_str(&auth) {
         headers.insert(http::header::PROXY_AUTHORIZATION, v);
       }
     }

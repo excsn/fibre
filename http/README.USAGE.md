@@ -372,7 +372,14 @@ let client = fibre_http::SyncClient::builder().proxy(proxy).no_proxy_for("localh
 let direct = fibre_http::SyncClient::builder().no_proxy().build_sync()?;
 ```
 
-Without either call a client reads `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` when it is built. `https://` goes through `CONNECT`. A 407 fails with `Error::ProxyAuth`.
+The scheme picks the kind of proxy: `http`, `https`, `socks5` or `socks5h`. With `socks5` the client looks the origin's name up. With `socks5h` the proxy does.
+
+```rust
+let socks = fibre_http::Proxy::parse("socks5h://user:secret@127.0.0.1:1080")?;
+let client = fibre_http::SyncClient::builder().proxy(socks).build_sync()?;
+```
+
+Without `proxy` or `no_proxy` a client reads `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` when it is built. A value it cannot use fails the requests that would have gone through it. Rejected credentials fail with `Error::ProxyAuth`.
 
 ## Decompressing Responses
 

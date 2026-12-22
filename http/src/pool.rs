@@ -31,7 +31,7 @@ const H3_BROKEN: Duration = Duration::from_secs(5 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Via {
   pub proxy: crate::proxy::Proxy,
-  /// `CONNECT` to the origin, for HTTPS. Otherwise requests go to the proxy in absolute form.
+  /// The proxy passes bytes to the origin, as it does for HTTPS and always under SOCKS. Otherwise requests go to the proxy in absolute form.
   pub tunnel: bool,
 }
 
@@ -87,9 +87,9 @@ impl Key {
   /// The pool key for `uri`. A forwarded `http://` request keys on the proxy, so its connections serve every origin.
   pub(crate) fn for_target(uri: &http::Uri, proxies: &crate::proxy::Proxies, group: &Group) -> Result<Key, Error> {
     let origin = Key::from_uri(uri, group)?;
-    Ok(match proxies.for_target(origin.https, &origin.host) {
+    Ok(match proxies.for_target(origin.https, &origin.host)? {
       None => origin,
-      Some(proxy) if origin.https => Key { via: Some(Via { proxy: proxy.clone(), tunnel: true }), ..origin },
+      Some(proxy) if origin.https || proxy.is_socks() => Key { via: Some(Via { proxy: proxy.clone(), tunnel: true }), ..origin },
       Some(proxy) => Key { group: origin.group, https: false, host: proxy.host.clone(), port: proxy.port, via: Some(Via { proxy: proxy.clone(), tunnel: false }) },
     })
   }
@@ -762,10 +762,10 @@ impl Pool {
         Found::Dial => {
           let reservation = Reservation { host: &host, h3: false };
           let since = Instant::now();
-          let addrs = dial::resolve_sync(key);
+          let routes = dial::resolve_sync(key);
           std::mem::forget(reservation);
-          match addrs {
-            Ok(addrs) => (Opening::new(dialer, key, addrs, since), false),
+          match routes {
+            Ok(routes) => (Opening::new(dialer, key, routes, since), false),
             Err(e) => return self.dialed(&host, Err(e)),
           }
         }
@@ -821,13 +821,13 @@ impl Pool {
         Found::Dial => {
           let reservation = Reservation { host: &host, h3: false };
           let since = Instant::now();
-          let addrs = dial::resolve_async(dialer, key, deadline).await;
+          let routes = dial::resolve_async(dialer, key, deadline).await;
           if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Error::Timeout);
           }
           std::mem::forget(reservation);
-          match addrs {
-            Ok(addrs) => (Opening::new(dialer, key, addrs, since), false),
+          match routes {
+            Ok(routes) => (Opening::new(dialer, key, routes, since), false),
             Err(e) => return self.dialed(&host, Err(e)),
           }
         }

@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use crate::Error;
 use crate::conn::{Conn, Proto};
 use crate::engine::Engine;
-use crate::io::Io;
+use crate::io::{Carrier, Io};
 use crate::pool::Key;
-use crate::proxy::Tunnel;
+use crate::proxy::{Kind, Tunnel};
 use crate::wait::{Interest, Registration};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,13 +44,49 @@ pub(crate) struct H3Target {
   pub fallback: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct Dialer {
+/// How TLS connections are made.
+#[derive(Clone, Default)]
+pub(crate) struct Tls {
   #[cfg(feature = "rustls")]
-  pub tls: Option<Arc<rustls::ClientConfig>>,
-  /// Set when HTTPS goes through native-tls instead of rustls.
+  pub rustls: Option<Arc<rustls::ClientConfig>>,
+  /// Set when TLS goes through native-tls instead of rustls.
   #[cfg(feature = "native-tls")]
   pub native: Option<native_tls::TlsConnector>,
+}
+
+impl Tls {
+  /// TLS to `host` over `io`, its handshake still to come.
+  fn over(&self, io: Io, host: &str) -> Result<Io, Error> {
+    #[cfg(feature = "native-tls")]
+    if let Some(connector) = self.native.clone() {
+      return Ok(match io {
+        Io::Plain(sock) => Io::Native(Box::new(crate::io::native::NativeIo::new(sock, connector, host.to_owned()))),
+        io => Io::Nested(Box::new(crate::io::Nested::native(io, connector, host.to_owned()))),
+      });
+    }
+    #[cfg(feature = "rustls")]
+    {
+      let config = self.rustls.clone().ok_or_else(|| Error::Tls("no TLS configuration".into()))?;
+      let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| Error::Tls(e.to_string()))?;
+      let tls = rustls::ClientConnection::new(config, name).map_err(|e| Error::Tls(e.to_string()))?;
+      Ok(match io {
+        Io::Plain(sock) => Io::Tls(Box::new((sock, tls.into()))),
+        io => Io::Nested(Box::new(crate::io::Nested::rustls(io, tls.into()))),
+      })
+    }
+    #[cfg(not(feature = "rustls"))]
+    {
+      let _ = (io, host);
+      Err(Error::Tls("https needs the rustls feature".into()))
+    }
+  }
+}
+
+#[derive(Clone)]
+pub(crate) struct Dialer {
+  pub tls: Tls,
+  /// For the TLS connection to an `https://` proxy: HTTP/1.1 only and no client certificate. Set when there is such a proxy.
+  pub proxy_tls: Option<Tls>,
   pub h2_prior_knowledge: bool,
   /// HTTP/2 PING interval and PONG timeout.
   #[cfg_attr(not(feature = "http2"), allow(dead_code))]
@@ -63,11 +99,33 @@ pub(crate) struct Dialer {
   pub h3: Option<H3>,
 }
 
-/// Where the TCP connection goes: the tunnel's proxy, or the key's host, which is the proxy for a forwarded key.
+/// Where the TCP connection goes: the proxy or the key's host.
 fn endpoint(key: &Key) -> (&str, u16) {
   match &key.via {
-    Some(via) if via.tunnel => (via.proxy.host.as_str(), via.proxy.port),
-    _ => (key.host.as_str(), key.port),
+    Some(via) => (via.proxy.host.as_str(), via.proxy.port),
+    None => (key.host.as_str(), key.port),
+  }
+}
+
+/// The origin, when the proxy is given its address and not its name.
+fn looked_up_here(key: &Key) -> Option<(&str, u16)> {
+  key.via.as_ref().filter(|v| v.proxy.kind == Kind::Socks5).map(|_| (key.host.as_str(), key.port))
+}
+
+/// One way to reach the origin.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Route {
+  /// Where the TCP connection goes.
+  addr: SocketAddr,
+  /// The origin's address, for a proxy that is given one.
+  target: Option<SocketAddr>,
+}
+
+/// Every address of the origin through every address of the proxy. With no `targets`, `addrs` alone.
+fn routes(addrs: Vec<SocketAddr>, targets: Option<Vec<SocketAddr>>) -> Vec<Route> {
+  match targets {
+    None => addrs.into_iter().map(|addr| Route { addr, target: None }).collect(),
+    Some(targets) => targets.into_iter().flat_map(|t| addrs.iter().map(move |&addr| Route { addr, target: Some(t) })).collect(),
   }
 }
 
@@ -100,35 +158,11 @@ fn dial_deadline(dialer: &Dialer, deadline: Option<Instant>) -> Option<Instant> 
   Some(deadline.map_or(connect, |d| d.min(connect)))
 }
 
-fn transport(dialer: &Dialer, key: &Key, sock: TcpStream) -> Result<Io, Error> {
-  sock.set_nodelay(true)?;
-  sock.set_nonblocking(true)?;
-  if !key.https {
-    return Ok(Io::Plain(sock));
-  }
-  #[cfg(feature = "native-tls")]
-  if let Some(connector) = dialer.native.clone() {
-    return Ok(Io::Native(Box::new(crate::io::native::NativeIo::new(sock, connector, key.host.clone()))));
-  }
-  #[cfg(feature = "rustls")]
-  {
-    let config = dialer.tls.clone().ok_or_else(|| Error::Tls("no TLS configuration".into()))?;
-    let name = rustls::pki_types::ServerName::try_from(key.host.clone()).map_err(|e| Error::Tls(e.to_string()))?;
-    let tls = rustls::ClientConnection::new(config, name).map_err(|e| Error::Tls(e.to_string()))?;
-    Ok(Io::Tls(Box::new((sock, tls.into()))))
-  }
-  #[cfg(not(feature = "rustls"))]
-  {
-    let _ = dialer;
-    Err(Error::Tls("https needs the rustls feature".into()))
-  }
-}
-
 #[cfg_attr(not(all(feature = "http1", feature = "http2")), allow(unreachable_code, unused_variables))]
 fn finish(dialer: &Dialer, key: &Key, io: Io, reg: Registration) -> Result<Arc<Conn>, Error> {
   let h2 = match io.alpn() {
     Some(p) => p == b"h2",
-    None => !key.https && dialer.h2_prior_knowledge && key.via.is_none(),
+    None => !key.https && dialer.h2_prior_knowledge && key.forwarded().is_none(),
   };
   let (engine, proto): (Box<dyn Engine + Send>, Proto) = if h2 {
     #[cfg(feature = "http2")]
@@ -157,15 +191,23 @@ fn finish(dialer: &Dialer, key: &Key, io: Io, reg: Registration) -> Result<Arc<C
   Ok(Conn::new(engine, io, proto, reg)?)
 }
 
-/// The addresses a connection for `key` can go to.
-pub(crate) fn resolve_sync(key: &Key) -> Result<Vec<SocketAddr>, Error> {
-  Ok(endpoint(key).to_socket_addrs()?.collect())
+/// The ways a connection for `key` can go.
+pub(crate) fn resolve_sync(key: &Key) -> Result<Vec<Route>, Error> {
+  let targets = looked_up_here(key).map(|origin| origin.to_socket_addrs()).transpose()?;
+  Ok(routes(endpoint(key).to_socket_addrs()?.collect(), targets.map(Iterator::collect)))
 }
 
 /// [`resolve_sync`] without blocking, within the connect timeout and `deadline`.
-pub(crate) async fn resolve_async(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Vec<SocketAddr>, Error> {
-  let (host, port) = endpoint(key);
-  match tokio::time::timeout(remaining(deadline, dialer.connect_cap())?, lookup_async(host, port)).await {
+pub(crate) async fn resolve_async(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Vec<Route>, Error> {
+  let lookups = async {
+    let targets = match looked_up_here(key) {
+      Some((host, port)) => Some(lookup_async(host, port).await?),
+      None => None,
+    };
+    let (host, port) = endpoint(key);
+    Ok(routes(lookup_async(host, port).await?, targets))
+  };
+  match tokio::time::timeout(remaining(deadline, dialer.connect_cap())?, lookups).await {
     Ok(found) => found,
     Err(_) => Err(Error::Timeout),
   }
@@ -175,7 +217,7 @@ pub(crate) async fn resolve_async(dialer: &Dialer, key: &Key, deadline: Option<I
 pub(crate) struct Opening {
   dialer: Dialer,
   key: Key,
-  untried: VecDeque<SocketAddr>,
+  untried: VecDeque<Route>,
   attempts: Vec<Attempt>,
   last_start: Instant,
   deadline: Instant,
@@ -191,17 +233,17 @@ struct Failed {
 }
 
 impl Opening {
-  /// Opens a connection to one of `addrs`, within the connect timeout from `since`.
-  pub(crate) fn new(dialer: &Dialer, key: &Key, addrs: Vec<SocketAddr>, since: Instant) -> Self {
+  /// Opens a connection by one of `routes`, within the connect timeout from `since`.
+  pub(crate) fn new(dialer: &Dialer, key: &Key, routes: Vec<Route>, since: Instant) -> Self {
     let deadline = crate::after(since, dialer.connect_cap());
-    Self { dialer: dialer.clone(), key: key.clone(), untried: addrs.into(), attempts: Vec::new(), last_start: since, deadline, repeat: true, failed: None }
+    Self { dialer: dialer.clone(), key: key.clone(), untried: routes.into(), attempts: Vec::new(), last_start: since, deadline, repeat: true, failed: None }
   }
 
   /// Opens another connection to the address the socket `peer` is connected to, which needs no lookup.
   pub(crate) fn beside(dialer: &Dialer, key: &Key, peer: RawFd) -> io::Result<Self> {
     // SAFETY: the caller's connection keeps `peer` open. `ManuallyDrop` leaves closing it to that connection.
     let sock = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(peer) });
-    Ok(Self { repeat: false, ..Self::new(dialer, key, vec![sock.peer_addr()?], Instant::now()) })
+    Ok(Self { repeat: false, ..Self::new(dialer, key, vec![Route { addr: sock.peer_addr()?, target: None }], Instant::now()) })
   }
 
   pub(crate) fn deadline(&self) -> Instant {
@@ -213,10 +255,10 @@ impl Opening {
     !self.untried.is_empty() || (self.repeat && self.attempts.len() == 1)
   }
 
-  fn next_addr(&mut self) -> Option<SocketAddr> {
+  fn next_route(&mut self) -> Option<Route> {
     self.untried.pop_front().or_else(|| {
       let [running] = &self.attempts[..] else { return None };
-      std::mem::take(&mut self.repeat).then_some(running.addr)
+      std::mem::take(&mut self.repeat).then_some(running.route)
     })
   }
 
@@ -245,12 +287,12 @@ impl Opening {
       } else if !self.has_backup() || now < self.last_start + BACKUP_AFTER {
         return Ok(None);
       }
-      let Some(addr) = self.next_addr() else {
+      let Some(route) = self.next_route() else {
         return Err(Error::Io(format!("no address for {}", endpoint(&self.key).0)));
       };
       self.last_start = now;
-      match connect(addr) {
-        Ok(sock) => self.attempts.push(Attempt { addr, reg: Registration::default(), step: Some(Step::Connecting(sock)), interest: Interest::WRITE }),
+      match connect(route.addr) {
+        Ok(sock) => self.attempts.push(Attempt { route, reg: Registration::default(), step: Some(Step::Connecting(sock)), interest: Interest::WRITE }),
         Err(e) => self.failed = Some(Failed { error: e.into(), unreachable: true }),
       }
     }
@@ -302,7 +344,7 @@ impl Opening {
 
 /// One socket on its way to being a connection.
 struct Attempt {
-  addr: SocketAddr,
+  route: Route,
   /// Ahead of `step`, so it goes before the socket it registers closes.
   reg: Registration,
   step: Option<Step>,
@@ -311,16 +353,27 @@ struct Attempt {
 
 enum Step {
   Connecting(TcpStream),
-  Tunnelling(TcpStream, Tunnel),
+  /// The TLS handshake with an `https://` proxy.
+  Greeting(Io),
+  Tunnelling(Carrier, Tunnel),
   Handshaking(Io),
 }
 
 impl Attempt {
   fn fd(&self) -> Option<RawFd> {
     self.step.as_ref().map(|step| match step {
-      Step::Connecting(sock) | Step::Tunnelling(sock, _) => sock.as_raw_fd(),
-      Step::Handshaking(io) => io.fd(),
+      Step::Connecting(sock) => sock.as_raw_fd(),
+      Step::Tunnelling(carrier, _) => carrier.fd(),
+      Step::Greeting(io) | Step::Handshaking(io) => io.fd(),
     })
+  }
+
+  /// The step after `io` reaches the proxy or, with none, the origin.
+  fn reached(&self, dialer: &Dialer, key: &Key, io: Io) -> Result<Step, Error> {
+    match key.via.as_ref().filter(|v| v.tunnel) {
+      Some(via) => Ok(Step::Tunnelling(Carrier::new(io), Tunnel::new(&via.proxy, &key.host, key.port, self.route.target, &dialer.user_agent)?)),
+      None => secure(dialer, key, io),
+    }
   }
 
   fn advance(&mut self, dialer: &Dialer, key: &Key) -> Result<Option<Arc<Conn>>, Failed> {
@@ -336,19 +389,32 @@ impl Attempt {
           if let Some(e) = sock.take_error().map_err(unreachable)? {
             return Err(unreachable(e));
           }
-          self.step = Some(match key.via.as_ref().filter(|v| v.tunnel) {
-            Some(via) => Step::Tunnelling(sock, Tunnel::new(&via.proxy, &key.host, key.port, &dialer.user_agent)),
-            None => Step::Handshaking(transport(dialer, key, sock).map_err(reached)?),
+          sock.set_nodelay(true).map_err(|e| reached(e.into()))?;
+          let io = Io::Plain(sock);
+          self.step = Some(match key.via.as_ref().filter(|v| v.proxy.kind == Kind::Https) {
+            Some(via) => {
+              let tls = dialer.proxy_tls.as_ref().ok_or_else(|| reached(Error::Tls("no TLS configuration for the proxy".into())))?;
+              Step::Greeting(tls.over(io, &via.proxy.host).map_err(reached)?)
+            }
+            None => self.reached(dialer, key, io).map_err(reached)?,
           });
         }
-        Some(Step::Tunnelling(sock, mut tunnel)) => {
-          if let Some(interest) = tunnel.advance(&sock).map_err(reached)? {
+        Some(Step::Greeting(mut io)) => {
+          if let Some(interest) = io.handshake().map_err(|e| reached(Error::Tls(format!("proxy: {e}"))))? {
             self.interest = interest;
-            self.step = Some(Step::Tunnelling(sock, tunnel));
+            self.step = Some(Step::Greeting(io));
+            return Ok(None);
+          }
+          self.step = Some(self.reached(dialer, key, io).map_err(reached)?);
+        }
+        Some(Step::Tunnelling(mut carrier, mut tunnel)) => {
+          if let Some(interest) = tunnel.advance(&mut carrier).map_err(|r| Failed { error: r.error, unreachable: r.unreachable })? {
+            self.interest = interest;
+            self.step = Some(Step::Tunnelling(carrier, tunnel));
             return Ok(None);
           }
           self.reg.forget();
-          self.step = Some(Step::Handshaking(transport(dialer, key, sock).map_err(reached)?));
+          self.step = Some(secure(dialer, key, carrier.into_io()).map_err(reached)?);
         }
         Some(Step::Handshaking(mut io)) => {
           if let Some(interest) = io.handshake().map_err(|e| reached(Error::Tls(e.to_string())))? {
@@ -362,6 +428,11 @@ impl Attempt {
       }
     }
   }
+}
+
+/// The step after `io` carries bytes to the origin or to a proxy that takes requests for it.
+fn secure(dialer: &Dialer, key: &Key, io: Io) -> Result<Step, Error> {
+  Ok(Step::Handshaking(if key.https { dialer.tls.over(io, &key.host)? } else { io }))
 }
 
 fn writable(fd: RawFd) -> io::Result<bool> {

@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 
 use crate::wait::Interest;
 
@@ -42,6 +42,9 @@ pub enum Io {
   Tls(Box<(TcpStream, rustls::Connection)>),
   #[cfg(feature = "native-tls")]
   Native(Box<native::NativeIo>),
+  /// TLS inside another transport, such as the TLS connection to a proxy.
+  #[cfg(any(feature = "rustls", feature = "native-tls"))]
+  Nested(Box<Nested>),
   #[cfg(shuttle)]
   Model(std::sync::Arc<model::Pipe>),
 }
@@ -55,6 +58,8 @@ impl Io {
       Io::Tls(t) => t.0.as_raw_fd(),
       #[cfg(feature = "native-tls")]
       Io::Native(n) => n.sock.as_raw_fd(),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.under.fd(),
       #[cfg(shuttle)]
       Io::Model(_) => -1,
     }
@@ -81,22 +86,12 @@ impl Io {
       #[cfg(feature = "rustls")]
       Io::Tls(t) => {
         let (sock, tls) = &mut **t;
-        loop {
-          match tls.reader().read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e),
-          }
-          match tls.read_tls(sock) {
-            Ok(_) => {
-              tls.process_new_packets().map_err(io::Error::other)?;
-            }
-            Err(e) => return Err(e),
-          }
-        }
+        tls_read(sock, tls, buf)
       }
       #[cfg(feature = "native-tls")]
       Io::Native(n) => n.read(buf),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.read(buf),
       #[cfg(shuttle)]
       Io::Model(pipe) => pipe.read(buf),
     }
@@ -111,32 +106,11 @@ impl Io {
         Ok(())
       }
       #[cfg(feature = "rustls")]
-      Io::Tls(t) => {
-        let tls = &mut t.1;
-        let mut out = Vec::new();
-        let mut from = 0;
-        // rustls holds at most its buffer limit of ciphertext, 64 KiB by default, so plaintext goes in a piece at a
-        // time with the ciphertext taken out between pieces.
-        while from < pending.len() {
-          let taken = tls.writer().write(&pending[from..])?;
-          from += taken;
-          let drained = tls.wants_write();
-          while tls.wants_write() {
-            tls.write_tls(&mut out)?;
-          }
-          if taken == 0 && !drained {
-            return Err(io::ErrorKind::WriteZero.into());
-          }
-        }
-        pending.clear();
-        while tls.wants_write() {
-          tls.write_tls(&mut out)?;
-        }
-        wire.extend_from_slice(&out);
-        Ok(())
-      }
+      Io::Tls(t) => tls_seal(&mut t.1, pending, wire),
       #[cfg(feature = "native-tls")]
       Io::Native(n) => n.seal(pending, wire),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.seal(pending, wire),
       #[cfg(shuttle)]
       Io::Model(_) => {
         wire.extend_from_slice(pending);
@@ -155,6 +129,8 @@ impl Io {
       Io::Tls(t) => Ok(Writer::Tcp(t.0.try_clone()?)),
       #[cfg(feature = "native-tls")]
       Io::Native(n) => Ok(Writer::Tcp(n.sock.try_clone()?)),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.under.io.writer(),
       #[cfg(shuttle)]
       Io::Model(pipe) => Ok(Writer::Model(pipe.clone())),
     }
@@ -167,29 +143,12 @@ impl Io {
       #[cfg(feature = "rustls")]
       Io::Tls(t) => {
         let (sock, tls) = &mut **t;
-        loop {
-          while tls.wants_write() {
-            match tls.write_tls(sock) {
-              Ok(_) => {}
-              Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::WRITE)),
-              Err(e) => return Err(e),
-            }
-          }
-          if !tls.is_handshaking() {
-            return Ok(None);
-          }
-          match tls.read_tls(sock) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(_) => {
-              tls.process_new_packets().map_err(io::Error::other)?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::READ)),
-            Err(e) => return Err(e),
-          }
-        }
+        tls_handshake(sock, tls)
       }
       #[cfg(feature = "native-tls")]
       Io::Native(n) => n.handshake(),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.handshake(),
       #[cfg(shuttle)]
       Io::Model(_) => Ok(None),
     }
@@ -202,6 +161,8 @@ impl Io {
       Io::Tls(t) => t.1.alpn_protocol().map(<[u8]>::to_vec),
       #[cfg(feature = "native-tls")]
       Io::Native(n) => n.alpn(),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.alpn(),
       #[cfg(shuttle)]
       Io::Model(_) => None,
     }
@@ -227,6 +188,211 @@ impl Io {
     let mut byte = 0u8;
     let n = unsafe { libc::recv(self.fd(), (&mut byte as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
     n >= 0
+  }
+
+  /// Writes bytes `seal` made to the socket.
+  fn send(&mut self, wire: &[u8]) -> io::Result<usize> {
+    match self {
+      Io::Plain(s) => s.write(wire),
+      Io::Udp(s) => s.send(wire),
+      #[cfg(feature = "rustls")]
+      Io::Tls(t) => t.0.write(wire),
+      #[cfg(feature = "native-tls")]
+      Io::Native(n) => n.sock.write(wire),
+      #[cfg(any(feature = "rustls", feature = "native-tls"))]
+      Io::Nested(n) => n.under.io.send(wire),
+      #[cfg(shuttle)]
+      Io::Model(pipe) => {
+        pipe.send(wire);
+        Ok(wire.len())
+      }
+    }
+  }
+}
+
+#[cfg(feature = "rustls")]
+fn tls_read(under: &mut impl Read, tls: &mut rustls::Connection, buf: &mut [u8]) -> io::Result<usize> {
+  loop {
+    match tls.reader().read(buf) {
+      Ok(n) => return Ok(n),
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+      Err(e) => return Err(e),
+    }
+    tls.read_tls(under)?;
+    tls.process_new_packets().map_err(io::Error::other)?;
+  }
+}
+
+#[cfg(feature = "rustls")]
+fn tls_seal(tls: &mut rustls::Connection, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+  let mut out = Vec::new();
+  let mut from = 0;
+  // rustls holds at most its buffer limit of ciphertext, 64 KiB by default, so plaintext goes in a piece at a
+  // time with the ciphertext taken out between pieces.
+  while from < pending.len() {
+    let taken = tls.writer().write(&pending[from..])?;
+    from += taken;
+    let drained = tls.wants_write();
+    while tls.wants_write() {
+      tls.write_tls(&mut out)?;
+    }
+    if taken == 0 && !drained {
+      return Err(io::ErrorKind::WriteZero.into());
+    }
+  }
+  pending.clear();
+  while tls.wants_write() {
+    tls.write_tls(&mut out)?;
+  }
+  wire.extend_from_slice(&out);
+  Ok(())
+}
+
+#[cfg(feature = "rustls")]
+fn tls_handshake(under: &mut (impl Read + Write), tls: &mut rustls::Connection) -> io::Result<Option<Interest>> {
+  loop {
+    while tls.wants_write() {
+      match tls.write_tls(under) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::WRITE)),
+        Err(e) => return Err(e),
+      }
+    }
+    if !tls.is_handshaking() {
+      return Ok(None);
+    }
+    match tls.read_tls(under) {
+      Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+      Ok(_) => {
+        tls.process_new_packets().map_err(io::Error::other)?;
+      }
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::READ)),
+      Err(e) => return Err(e),
+    }
+  }
+}
+
+/// An `Io` as the byte stream another protocol runs over, such as a proxy's handshake or TLS to the origin behind it.
+///
+/// `write` takes all it is given and keeps what the socket has no room for. The next `write` or `flush` sends that first and fails with `WouldBlock` while some is left.
+pub struct Carrier {
+  io: Io,
+  wire: BytesMut,
+}
+
+impl Carrier {
+  /// `io` past its handshake.
+  pub fn new(io: Io) -> Self {
+    Self { io, wire: BytesMut::new() }
+  }
+
+  pub fn fd(&self) -> RawFd {
+    self.io.fd()
+  }
+
+  /// The transport again, once `flush` has succeeded.
+  pub fn into_io(self) -> Io {
+    debug_assert!(self.wire.is_empty());
+    self.io
+  }
+}
+
+impl Read for Carrier {
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    self.io.read(buf)
+  }
+}
+
+impl Write for Carrier {
+  fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    self.flush()?;
+    self.io.seal(&mut BytesMut::from(buf), &mut self.wire)?;
+    match self.flush() {
+      Err(e) if e.kind() != io::ErrorKind::WouldBlock => Err(e),
+      _ => Ok(buf.len()),
+    }
+  }
+
+  fn flush(&mut self) -> io::Result<()> {
+    while !self.wire.is_empty() {
+      match self.io.send(&self.wire)? {
+        0 => return Err(io::ErrorKind::WriteZero.into()),
+        n => self.wire.advance(n),
+      }
+    }
+    Ok(())
+  }
+}
+
+#[cfg(any(feature = "rustls", feature = "native-tls"))]
+enum Inner {
+  #[cfg(feature = "rustls")]
+  Rustls(rustls::Connection),
+  #[cfg(feature = "native-tls")]
+  Native(native::NativeTls),
+}
+
+/// TLS over a transport that has a protocol of its own.
+#[cfg(any(feature = "rustls", feature = "native-tls"))]
+pub struct Nested {
+  under: Carrier,
+  inner: Inner,
+}
+
+#[cfg(any(feature = "rustls", feature = "native-tls"))]
+impl Nested {
+  #[cfg(feature = "rustls")]
+  pub fn rustls(under: Io, tls: rustls::Connection) -> Self {
+    Self { under: Carrier::new(under), inner: Inner::Rustls(tls) }
+  }
+
+  #[cfg(feature = "native-tls")]
+  pub fn native(under: Io, connector: native_tls::TlsConnector, host: String) -> Self {
+    Self { under: Carrier::new(under), inner: Inner::Native(native::NativeTls::new(connector, host)) }
+  }
+
+  fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    match &mut self.inner {
+      #[cfg(feature = "rustls")]
+      Inner::Rustls(tls) => tls_read(&mut self.under, tls, buf),
+      #[cfg(feature = "native-tls")]
+      Inner::Native(tls) => tls.read(&mut self.under, buf),
+    }
+  }
+
+  fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+    let mut sealed = BytesMut::new();
+    match &mut self.inner {
+      #[cfg(feature = "rustls")]
+      Inner::Rustls(tls) => tls_seal(tls, pending, &mut sealed)?,
+      #[cfg(feature = "native-tls")]
+      Inner::Native(tls) => tls.seal(pending, &mut sealed)?,
+    }
+    wire.extend_from_slice(&self.under.wire.split());
+    self.under.io.seal(&mut sealed, wire)
+  }
+
+  fn handshake(&mut self) -> io::Result<Option<Interest>> {
+    let waits_for = match &mut self.inner {
+      #[cfg(feature = "rustls")]
+      Inner::Rustls(tls) => tls_handshake(&mut self.under, tls)?,
+      #[cfg(feature = "native-tls")]
+      Inner::Native(tls) => tls.handshake(&mut self.under)?,
+    };
+    match self.under.flush() {
+      Ok(()) => Ok(waits_for),
+      Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Some(Interest::WRITE)),
+      Err(e) => Err(e),
+    }
+  }
+
+  fn alpn(&self) -> Option<Vec<u8>> {
+    match &self.inner {
+      #[cfg(feature = "rustls")]
+      Inner::Rustls(tls) => tls.alpn_protocol().map(<[u8]>::to_vec),
+      #[cfg(feature = "native-tls")]
+      Inner::Native(tls) => tls.alpn(),
+    }
   }
 }
 
@@ -286,11 +452,16 @@ pub mod native {
 
   pub struct NativeIo {
     pub sock: TcpStream,
+    tls: NativeTls,
+  }
+
+  /// The TLS side alone, over any stream that does not block.
+  pub(super) struct NativeTls {
     state: State,
   }
 
   /// Writes `mem`'s ciphertext to the socket. Returns whether all of it went.
-  fn write_out(sock: &mut TcpStream, mem: &mut Mem) -> io::Result<bool> {
+  fn write_out(sock: &mut impl Write, mem: &mut Mem) -> io::Result<bool> {
     while !mem.outbound.is_empty() {
       match sock.write(&mem.outbound) {
         Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -305,7 +476,7 @@ pub mod native {
   }
 
   /// Reads ciphertext from the socket into `mem`. Returns whether anything arrived, the end included.
-  fn read_in(sock: &mut TcpStream, mem: &mut Mem) -> io::Result<bool> {
+  fn read_in(sock: &mut impl Read, mem: &mut Mem) -> io::Result<bool> {
     let mut buf = [0u8; 16 * 1024];
     match sock.read(&mut buf) {
       Ok(0) => {
@@ -327,10 +498,32 @@ pub mod native {
 
   impl NativeIo {
     pub fn new(sock: TcpStream, connector: TlsConnector, host: String) -> Self {
-      Self { sock, state: State::Start(connector, host) }
+      Self { sock, tls: NativeTls::new(connector, host) }
     }
 
     pub fn handshake(&mut self) -> io::Result<Option<Interest>> {
+      self.tls.handshake(&mut self.sock)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+      self.tls.read(&mut self.sock, buf)
+    }
+
+    pub fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+      self.tls.seal(pending, wire)
+    }
+
+    pub fn alpn(&self) -> Option<Vec<u8>> {
+      self.tls.alpn()
+    }
+  }
+
+  impl NativeTls {
+    pub(super) fn new(connector: TlsConnector, host: String) -> Self {
+      Self { state: State::Start(connector, host) }
+    }
+
+    pub(super) fn handshake(&mut self, under: &mut (impl Read + Write)) -> io::Result<Option<Interest>> {
       loop {
         self.state = match std::mem::replace(&mut self.state, State::Failed) {
           State::Start(connector, host) => match connector.connect(&host, Mem::default()) {
@@ -339,11 +532,11 @@ pub mod native {
             Err(HandshakeError::Failure(e)) => return Err(failure(e)),
           },
           State::Mid(mut mid) => {
-            if !write_out(&mut self.sock, mid.get_mut())? {
+            if !write_out(under, mid.get_mut())? {
               self.state = State::Mid(mid);
               return Ok(Some(Interest::WRITE));
             }
-            if !read_in(&mut self.sock, mid.get_mut())? {
+            if !read_in(under, mid.get_mut())? {
               self.state = State::Mid(mid);
               return Ok(Some(Interest::READ));
             }
@@ -354,7 +547,7 @@ pub mod native {
             }
           }
           State::Ready(mut tls) => {
-            let drained = write_out(&mut self.sock, tls.get_mut())?;
+            let drained = write_out(under, tls.get_mut())?;
             self.state = State::Ready(tls);
             return Ok(if drained { None } else { Some(Interest::WRITE) });
           }
@@ -363,7 +556,7 @@ pub mod native {
       }
     }
 
-    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(super) fn read(&mut self, under: &mut (impl Read + Write), buf: &mut [u8]) -> io::Result<usize> {
       let State::Ready(tls) = &mut self.state else { return Err(io::ErrorKind::NotConnected.into()) };
       loop {
         match tls.read(buf) {
@@ -371,11 +564,11 @@ pub mod native {
           Ok(0) if tls.get_ref().cut_off => return Err(io::ErrorKind::UnexpectedEof.into()),
           Ok(n) => return Ok(n),
           Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            write_out(&mut self.sock, tls.get_mut())?;
+            write_out(under, tls.get_mut())?;
             if tls.get_ref().eof && tls.get_ref().inbound.is_empty() {
               return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            if !read_in(&mut self.sock, tls.get_mut())? {
+            if !read_in(under, tls.get_mut())? {
               return Err(io::ErrorKind::WouldBlock.into());
             }
           }
@@ -385,7 +578,7 @@ pub mod native {
       }
     }
 
-    pub fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
+    pub(super) fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()> {
       let State::Ready(tls) = &mut self.state else { return Err(io::ErrorKind::NotConnected.into()) };
       if !pending.is_empty() {
         tls.write_all(pending)?;
@@ -396,7 +589,7 @@ pub mod native {
       Ok(())
     }
 
-    pub fn alpn(&self) -> Option<Vec<u8>> {
+    pub(super) fn alpn(&self) -> Option<Vec<u8>> {
       match &self.state {
         State::Ready(tls) => tls.negotiated_alpn().ok().flatten(),
         _ => None,

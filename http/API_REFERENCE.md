@@ -102,7 +102,7 @@ Configuration for both clients. `Default` is the configuration `new()` uses.
 * `pub fn build_sync(self) -> Result<SyncClient, Error>`
 * `pub fn build_async(self) -> Result<AsyncClient, Error>`
 
-Unless `proxy` or `no_proxy` is called, the proxies come from `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, lowercase before uppercase, read when the client is built. `HTTP_PROXY` is ignored while `REQUEST_METHOD` is set.
+Unless `proxy` or `no_proxy` is called, the proxies come from `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy`, lowercase before uppercase, read when the client is built. `HTTP_PROXY` is ignored while `REQUEST_METHOD` is set. A value `Proxy::parse` would refuse fails each request it applies to with `Error::Url`, which names the variable.
 
 ## 3. Requests
 
@@ -206,11 +206,18 @@ An `https://` origin whose response carried `Alt-Svc: h3` gets its next connecti
 
 ### `Proxy`
 
-An HTTP proxy at `http://[user:pass@]host[:port]`. Port 80 when absent. Userinfo is percent-decoded and sent as `Proxy-Authorization: Basic`.
+A proxy at `scheme://[user:pass@]host[:port]`. No scheme is `http`. Userinfo is percent-decoded. `Debug` leaves it out.
 
-* `pub fn parse(url: &str) -> Result<Proxy, Error>`: any scheme but `http` fails.
+| Scheme | Port when absent | Connection to the proxy | Credentials |
+|---|---|---|---|
+| `http` | 80 | HTTP | `Proxy-Authorization: Basic` |
+| `https` | 443 | HTTP over TLS, checked against the client's roots and never sent its `identity` | `Proxy-Authorization: Basic` |
+| `socks5` | 1080 | SOCKS5, given an address the client looked up | RFC 1929 |
+| `socks5h` | 1080 | SOCKS5, given the name to look up | RFC 1929 |
 
-`http://` requests go to the proxy in absolute form. `https://` requests go through `CONNECT`.
+* `pub fn parse(url: &str) -> Result<Proxy, Error>`: any other scheme, a missing host or a bad port fails with `Error::Url`, which never quotes the URL. So does a SOCKS user that is empty or over 255 bytes or a password over 255.
+
+Through an `http` or `https` proxy, `http://` requests go to the proxy in absolute form and `https://` requests go through `CONNECT`. Through a SOCKS proxy both go straight to the origin over the tunnel. HTTP/3 is not used through a proxy.
 
 ## 7. Engines
 
@@ -295,6 +302,6 @@ Under `http3`. Takes `Input::Datagram` and emits `NetAction::Datagram`. Every ca
 | `TooManyRedirects` | More redirects than `redirects` allows |
 | `TooLarge` | The body passed `max_response_size` |
 | `Status(u16)` | From `error_for_status` |
-| `ProxyAuth` | The proxy answered `CONNECT` with 407 |
+| `ProxyAuth` | The proxy answered `CONNECT` with 407 or a SOCKS proxy refused the credentials |
 
 A request that fails with `Refused` is sent again on another connection. One that fails with `Closed` or `Io` on a reused connection before its response head is sent again when its method is idempotent. A request makes at most three attempts and fails with the error of the last one. Neither retry applies to a reader or stream body.

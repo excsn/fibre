@@ -15,6 +15,8 @@ The engine types, transports, hybrid wait and HTTP/2 and HTTP/3 codec pieces fib
 * [3. Transports](#3-transports)
   * [`Io`](#io)
   * [`Writer`](#writer)
+  * [`Carrier`](#carrier)
+  * [`Nested`](#nested)
   * [`native::NativeIo`](#nativenativeio)
 * [4. Waiting](#4-waiting)
   * [`Interest`](#interest)
@@ -101,6 +103,7 @@ Module `io`. Every socket is non-blocking.
 * `Udp(UdpSocket)`: connected to its peer. Each read and write is one datagram.
 * `Tls(Box<(TcpStream, rustls::Connection)>)`: under `rustls`. Either side of TLS.
 * `Native(Box<native::NativeIo>)`: under `native-tls`. Client side only.
+* `Nested(Box<Nested>)`: under `rustls` or `native-tls`. TLS inside another transport.
 * `pub fn fd(&self) -> RawFd`
 * `pub fn waitable(&self) -> Waitable`
 * `pub fn is_datagram(&self) -> bool`
@@ -117,6 +120,21 @@ Module `io`. Every socket is non-blocking.
 The writing side of a socket. `#[non_exhaustive]`.
 
 * `pub fn write(&self, buf: &[u8]) -> io::Result<usize>`: on `Udp`, one datagram.
+
+### `Carrier`
+
+An `Io` as a byte stream for another protocol, such as a proxy's handshake. Implements `Read` and `Write`. `write` takes all it is given. While earlier bytes wait for the socket, `write` and `flush` fail with `WouldBlock`.
+
+* `pub fn new(io: Io) -> Carrier`: `io` past its handshake.
+* `pub fn fd(&self) -> RawFd`
+* `pub fn into_io(self) -> Io`: the transport again, once `flush` has succeeded.
+
+### `Nested`
+
+TLS inside another transport, for `Io::Nested`. Client side only.
+
+* `pub fn rustls(under: Io, tls: rustls::Connection) -> Nested`: under `rustls`.
+* `pub fn native(under: Io, connector: TlsConnector, host: String) -> Nested`: under `native-tls`.
 
 ### `native::NativeIo`
 
