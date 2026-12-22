@@ -345,7 +345,7 @@ let redirect = none.get(url).send()?;
 println!("{:?}", redirect.headers().get("location"));
 ```
 
-301 and 302 turn a POST into a GET, 303 turns any method but HEAD into a GET, 307 and 308 keep the method and body. A redirect to another origin drops `Authorization`, `Cookie` and `Proxy-Authorization`. Past the limit the request fails with `Error::TooManyRedirects`.
+301 and 302 turn a POST into a GET, 303 turns any method but HEAD into a GET, 307 and 308 keep the method and body. A redirect to another origin drops `Authorization`, `Cookie`, `Proxy-Authorization` and a `Host` you set. Past the limit the request fails with `Error::TooManyRedirects`.
 
 ## Setting Timeouts
 
@@ -386,7 +386,7 @@ let raw = fibre_http::SyncClient::builder().decompress(false).build_sync()?.get(
 let mine = fibre_http::SyncClient::new().get(url).header("accept-encoding", "br").send()?;
 ```
 
-With a feature on, the client sends `Accept-Encoding` and decodes as the body streams. A request that sets its own `Accept-Encoding` gets the body as the server sent it.
+With a feature on, the client sends `Accept-Encoding` and decodes as the body streams. A request that sets its own `Accept-Encoding` gets the body as the server sent it. So does one with a `Range` header, since part of a compressed body cannot be decoded.
 
 ## Keeping Cookies
 

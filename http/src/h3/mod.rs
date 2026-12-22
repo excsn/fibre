@@ -18,6 +18,8 @@ use crate::engine::{self, Capacity, ConnEvent, Event, ExchangeId, Input, NetActi
 
 /// Response bytes read from a stream and not yet consumed by the caller. Past this the stream is not read, so QUIC flow control holds the server back.
 const RECV_WINDOW: usize = 1024 * 1024;
+/// The most a HEADERS frame may hold. It is read whole, so it has to fit the window beside the body.
+const MAX_FIELDS: u64 = 256 * 1024;
 /// The most of one `send_body` call taken at once.
 const SEND_CHUNK: usize = 256 * 1024;
 
@@ -36,7 +38,13 @@ struct Exchange {
   input: BytesMut,
   /// Bytes left in the DATA frame being read.
   data_left: u64,
+  /// Bytes left in a frame being skipped.
+  skip_left: u64,
   head: bool,
+  /// What the response still owes its `Content-Length`. `None` without one or when no body can come.
+  length_left: Option<u64>,
+  /// The request was one whose answer has no body or no length: HEAD or CONNECT.
+  bodiless: bool,
   /// `Event::Data` bytes not yet consumed.
   unconsumed: usize,
   /// The stream was left unread because `unconsumed` reached `RECV_WINDOW`.
@@ -252,9 +260,15 @@ impl Engine {
     if let Err(e) = self.frames(id, out) {
       return self.fail(id, e, out);
     }
+    if self.resume(id) {
+      return self.read_exchange(id, out);
+    }
     if fin {
       let ex = &self.exchanges[&id];
-      if !ex.head || !ex.input.is_empty() || ex.data_left > 0 {
+      if ex.length_left.is_some_and(|n| n > 0) {
+        return self.fail(id, Error::Protocol("the response body is shorter than its content-length".into()), out);
+      }
+      if !ex.head || !ex.input.is_empty() || ex.data_left > 0 || ex.skip_left > 0 {
         return self.fail(id, Error::Protocol("the response ended inside a frame or before its head".into()), out);
       }
       if let Some(ex) = self.remove(id) {
@@ -265,6 +279,14 @@ impl Engine {
       }
       out.events.push((id, Event::End));
     }
+  }
+
+  /// Whether a paused exchange has room to read again.
+  fn resume(&mut self, id: ExchangeId) -> bool {
+    let Some(ex) = self.exchanges.get_mut(&id) else { return false };
+    let room = ex.paused && ex.unconsumed + ex.input.len() <= RECV_WINDOW / 2;
+    ex.paused &= !room;
+    room
   }
 
   /// Turns the complete frames in an exchange's input into events.
@@ -281,12 +303,24 @@ impl Engine {
         out.events.push((id, Event::Data(ex.input.split_to(take).freeze())));
         continue;
       }
+      if ex.skip_left > 0 {
+        let skip = (ex.input.len() as u64).min(ex.skip_left) as usize;
+        if skip == 0 {
+          return Ok(());
+        }
+        ex.skip_left -= skip as u64;
+        ex.input.advance(skip);
+        continue;
+      }
       let mut b = &ex.input[..];
       let (Some(kind), Some(len)) = (get_varint(&mut b), get_varint(&mut b)) else { return Ok(()) };
       let header = ex.input.len() - b.len();
       if kind == FRAME_DATA {
         if !ex.head {
           return Err(Error::Protocol("DATA before the response head".into()));
+        }
+        if let Some(left) = &mut ex.length_left {
+          *left = left.checked_sub(len).ok_or_else(|| Error::Protocol("the response body is longer than its content-length".into()))?;
         }
         ex.input.advance(header);
         ex.data_left = len;
@@ -295,13 +329,18 @@ impl Engine {
       if NOT_ON_A_REQUEST.contains(&kind) {
         return Err(Error::Protocol(format!("frame type {kind:#x} on a request stream")));
       }
+      if kind != FRAME_HEADERS {
+        ex.input.advance(header);
+        ex.skip_left = len;
+        continue;
+      }
+      if len > MAX_FIELDS {
+        return Err(Error::Protocol(format!("response fields over {MAX_FIELDS} bytes")));
+      }
       if (b.len() as u64) < len {
         return Ok(());
       }
       let payload = ex.input.split_to(header + len as usize).split_off(header);
-      if kind != FRAME_HEADERS {
-        continue;
-      }
       let fields = qpack::decode(&payload).map_err(|e| Error::Protocol(e.0.into()))?;
       if ex.head {
         let mut trailers = HeaderMap::new();
@@ -319,6 +358,9 @@ impl Engine {
         out.events.push((id, Event::Informational(head)));
       } else {
         ex.head = true;
+        if !ex.bodiless && head.status != StatusCode::NOT_MODIFIED {
+          ex.length_left = head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+        }
         out.events.push((id, Event::Head(head)));
       }
     }
@@ -454,7 +496,7 @@ fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Result<ResponseHead, Error>
 }
 
 fn has_body(head: &RequestHead) -> bool {
-  if head.protocol.is_some() {
+  if head.protocol.is_some() || head.streamed {
     return true;
   }
   match head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
@@ -533,7 +575,10 @@ impl engine::Engine for Engine {
       wants_writable: false,
       input: BytesMut::new(),
       data_left: 0,
+      skip_left: 0,
       head: false,
+      length_left: None,
+      bodiless: matches!(head.method, Method::HEAD | Method::CONNECT),
       unconsumed: 0,
       paused: false,
     };
@@ -578,8 +623,7 @@ impl engine::Engine for Engine {
   fn consumed(&mut self, id: ExchangeId, n: usize, out: &mut Output) {
     let Some(ex) = self.exchanges.get_mut(&id) else { return };
     ex.unconsumed = ex.unconsumed.saturating_sub(n);
-    if ex.paused && ex.unconsumed + ex.input.len() <= RECV_WINDOW / 2 {
-      ex.paused = false;
+    if self.resume(id) {
       self.read_exchange(id, out);
       self.process(Instant::now(), out);
     }

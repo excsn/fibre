@@ -278,3 +278,62 @@ pub fn send(mode: Mode, client: &SyncClient, request: &Request) -> Result<Answer
     }),
   }
 }
+
+/// An HTTP/3 server that reads each request and sends the raw stream bytes `answer(path)` gives, then ends the stream.
+#[cfg(feature = "http3")]
+pub fn raw_h3(answer: impl Fn(&str) -> Vec<u8> + Clone + Send + Sync + 'static) -> (u16, Vec<u8>) {
+  use fibre_http_core::h3::{control_stream_preface, get_varint, qpack};
+  let Cert { der, config } = cert();
+  let mut tls = (*config).clone();
+  tls.alpn_protocols = vec![b"h3".to_vec()];
+  let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+  let (tx, rx) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    runtime().block_on(async move {
+      let endpoint = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), "127.0.0.1:0".parse().unwrap()).unwrap();
+      tx.send(endpoint.local_addr().unwrap().port()).unwrap();
+      while let Some(incoming) = endpoint.accept().await {
+        let answer = answer.clone();
+        tokio::spawn(async move {
+          let Ok(connection) = incoming.await else { return };
+          let mut control = connection.open_uni().await.unwrap();
+          control.write_all(&control_stream_preface()).await.unwrap();
+          while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let answer = answer.clone();
+            tokio::spawn(async move {
+              let request = recv.read_to_end(1 << 20).await.unwrap_or_default();
+              let mut rest = &request[..];
+              let (_, Some(len)) = (get_varint(&mut rest), get_varint(&mut rest)) else { return };
+              let fields = qpack::decode(&rest[..len as usize]).unwrap();
+              let path = fields.iter().find(|(n, _)| n == b":path").map(|(_, v)| String::from_utf8_lossy(v).into_owned()).unwrap();
+              let _ = send.write_all(&answer(&path)).await;
+              let _ = send.finish();
+              let _ = send.stopped().await;
+            });
+          }
+        });
+      }
+    });
+  });
+  (rx.recv().unwrap(), der)
+}
+
+#[cfg(feature = "http3")]
+pub fn h3_frame(kind: u64, payload: &[u8]) -> Vec<u8> {
+  let mut frame = Vec::new();
+  fibre_http_core::h3::put_varint(&mut frame, kind);
+  fibre_http_core::h3::put_varint(&mut frame, payload.len() as u64);
+  frame.extend_from_slice(payload);
+  frame
+}
+
+#[cfg(feature = "http3")]
+pub fn h3_headers(fields: &[(&str, &str)]) -> Vec<u8> {
+  use fibre_http_core::h3::{FRAME_HEADERS, qpack};
+  let mut block = Vec::new();
+  qpack::begin(&mut block);
+  for (name, value) in fields {
+    qpack::field(&mut block, name, value.as_bytes());
+  }
+  h3_frame(FRAME_HEADERS as u64, &block)
+}

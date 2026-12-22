@@ -80,8 +80,8 @@ Configuration for both clients. `Default` is the configuration `new()` uses.
 * `pub fn pool(self, pool: &Pool) -> Self`: shares `pool`. Clients share its connections only when their TLS, HTTP/2 and HTTP/3 settings are equal. Default: a pool of the client's own.
 * `pub fn timeout(self, timeout: Duration) -> Self`: one deadline per request, from checkout through the end of the body. Default: none.
 * `pub fn connect_timeout(self, timeout: Duration) -> Self`: the most time opening one connection may take: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it every request waiting for that connection fails with `Error::Timeout`. Default: 30 s.
-* `pub fn redirects(self, n: usize) -> Self`: the most redirects followed. Default: 10. `0` returns every redirect as the response.
-* `pub fn decompress(self, on: bool) -> Self`: decode gzip and zstd bodies and send `Accept-Encoding`. Default: `true`, with effect only under `gzip` or `zstd`.
+* `pub fn redirects(self, n: usize) -> Self`: the most redirects followed. Default: 10. `0` returns every redirect as the response. One to a scheme other than `http` or `https` is returned as the response.
+* `pub fn decompress(self, on: bool) -> Self`: decode gzip and zstd bodies and send `Accept-Encoding`. A request with a `Range` header is left out of both. Default: `true`, with effect only under `gzip` or `zstd`.
 * `pub fn default_headers(self, headers: http::HeaderMap) -> Self`: sent on every request. A request header of the same name replaces them.
 * `pub fn max_response_size(self, bytes: usize) -> Self`: the most bytes a body may decode to. Decoding stops there. Default: no limit.
 * `pub fn user_agent(self, value: &str) -> Result<Self, Error>`. Default: `fibre_http/<version>`.
@@ -237,7 +237,7 @@ A protocol engine: bytes or datagrams in, events and bytes or datagrams out, no 
 * `ExchangeId(pub u64)`
 * `Input<'a>`: `Stream(&'a mut BytesMut)` or `Datagram(BytesMut)`. `#[non_exhaustive]`. A stream engine is called with an empty `Stream` after `consumed`.
 * `Capacity`: `Unique { available: bool }` or `Shared { open: usize, max: usize }`. `#[non_exhaustive]`.
-* `RequestHead { method, uri, version, headers, protocol }`: `#[non_exhaustive]`, built with `RequestHead::new(method, uri, version, headers)`.
+* `RequestHead { method, uri, version, headers, protocol, streamed }`: `#[non_exhaustive]`, built with `RequestHead::new(method, uri, version, headers)`.
 * `ResponseHead { status, version, headers }`: `#[non_exhaustive]`, built with `ResponseHead::new(status, version, headers)`.
 * `OpenError`: `Full`, `GoingAway`, `Closed`. `#[non_exhaustive]`.
 * `NetAction`: `Send(Bytes)`, `Datagram(Bytes)`, `Flush`, `Close`. `#[non_exhaustive]`. `Datagram` is one UDP datagram.
@@ -273,7 +273,7 @@ Under `http3`. Takes `Input::Datagram` and emits `NetAction::Datagram`. Every ca
 
 * `pub fn new(config: quinn_proto::ClientConfig, server_name: &str, remote: SocketAddr, now: Instant) -> Result<Engine, Error>`: verifies the server as `server_name`. `config`'s TLS configuration offers `h3` as its only ALPN protocol.
 
-`capacity` has `max` 0 until the QUIC handshake completes. QPACK uses the static table only, with a dynamic table capacity of 0 offered to the server. Response body read past 1 MiB unconsumed per exchange waits on `consumed`. One `send_body` call takes at most 256 KiB. Requests on streams at or past a GOAWAY's stream ID end in `Event::Reset(Error::Refused)`. `next_deadline` is QUIC's next timer.
+`capacity` has `max` 0 until the QUIC handshake completes. QPACK uses the static table only, with a dynamic table capacity of 0 offered to the server. Response body read past 1 MiB unconsumed per exchange waits on `consumed`. Response fields over 256 KiB or a body that is not its `Content-Length` fail the exchange with `Error::Protocol`. One `send_body` call takes at most 256 KiB. Requests on streams at or past a GOAWAY's stream ID end in `Event::Reset(Error::Refused)`. `next_deadline` is QUIC's next timer.
 
 ## 8. Error handling
 
@@ -297,4 +297,4 @@ Under `http3`. Takes `Input::Datagram` and emits `NetAction::Datagram`. Every ca
 | `Status(u16)` | From `error_for_status` |
 | `ProxyAuth` | The proxy answered `CONNECT` with 407 |
 
-A request that fails with `Refused` is sent again on another connection. One that fails with `Closed` or `Io` on a reused connection before its response head is sent again when its method is idempotent. A request makes at most three attempts. Neither retry applies to a reader or stream body.
+A request that fails with `Refused` is sent again on another connection. One that fails with `Closed` or `Io` on a reused connection before its response head is sent again when its method is idempotent. A request makes at most three attempts and fails with the error of the last one. Neither retry applies to a reader or stream body.

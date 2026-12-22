@@ -24,20 +24,39 @@ pub(crate) struct BodyState {
   received: usize,
   /// Events taken from the connection in one batch and not yet handled.
   queued: std::collections::VecDeque<Event>,
+  /// The request body of an extended CONNECT, which goes on after the response head.
+  upload: Option<Upload>,
 }
+
+/// A task sending a request body. It ends when this is dropped.
+pub(crate) struct Upload(pub tokio::task::JoinHandle<()>);
+
+impl Drop for Upload {
+  fn drop(&mut self) {
+    self.0.abort();
+  }
+}
+
+/// How long the body of a redirect may keep the next request waiting.
+const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl BodyState {
   pub(crate) fn new(lease: Lease, id: ExchangeId, deadline: Option<Instant>, empty: bool, decoder: Option<Decoder>, limit: Option<usize>, queued: std::collections::VecDeque<Event>) -> Self {
-    let mut state = Self { lease: Some(lease), id, deadline, done: false, leftover: Bytes::new(), trailers: None, decoder, limit, received: 0, queued };
+    let mut state = Self { lease: Some(lease), id, deadline, done: false, leftover: Bytes::new(), trailers: None, decoder, limit, received: 0, queued, upload: None };
     if empty {
       state.drain_queued();
     }
     state
   }
 
+  pub(crate) fn with_upload(mut self, upload: Option<Upload>) -> Self {
+    self.upload = upload;
+    self
+  }
+
   /// A body whose bytes are already here, with no exchange behind it.
   fn buffered(bytes: Bytes) -> Self {
-    Self { lease: None, id: ExchangeId(0), deadline: None, done: true, leftover: bytes, trailers: None, decoder: None, limit: None, received: 0, queued: std::collections::VecDeque::new() }
+    Self { lease: None, id: ExchangeId(0), deadline: None, done: true, leftover: bytes, trailers: None, decoder: None, limit: None, received: 0, queued: std::collections::VecDeque::new(), upload: None }
   }
 
   /// Takes queued events without waiting. Returns whether the body reached its end.
@@ -119,8 +138,14 @@ impl BodyState {
     }
   }
 
-  /// Reads and discards up to `limit` bytes so a short body leaves its connection reusable.
+  fn hurry(&mut self) {
+    let soon = Instant::now() + DRAIN_WAIT;
+    self.deadline = Some(self.deadline.map_or(soon, |d| d.min(soon)));
+  }
+
+  /// Reads and discards up to `limit` bytes so a short body leaves its connection reusable. One that takes over `DRAIN_WAIT` is given up.
   pub(crate) fn drain_sync(mut self, limit: usize) {
+    self.hurry();
     let mut read = 0;
     while read <= limit {
       match self.chunk_sync() {
@@ -131,6 +156,7 @@ impl BodyState {
   }
 
   pub(crate) async fn drain_async(mut self, limit: usize) {
+    self.hurry();
     let mut read = 0;
     while read <= limit {
       match self.chunk_async().await {

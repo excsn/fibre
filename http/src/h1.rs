@@ -206,8 +206,13 @@ fn request(head: RequestHead) -> Result<Call<Prepare>, ureq_proto::Error> {
   let mut builder = http::Request::builder().method(head.method).uri(head.uri).version(head.version);
   if let Some(headers) = builder.headers_mut() {
     *headers = head.headers;
+    if head.streamed && !headers.contains_key(http::header::CONTENT_LENGTH) {
+      headers.entry(http::header::TRANSFER_ENCODING).or_insert(http::HeaderValue::from_static("chunked"));
+    }
   }
-  Call::new(builder.body(()).expect("request parts were already valid"))
+  let mut call = Call::new(builder.body(()).expect("request parts were already valid"))?;
+  call.allow_non_standard_methods(true);
+  Ok(call)
 }
 
 impl engine::Engine for Engine {

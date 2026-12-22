@@ -18,12 +18,14 @@ pub struct RequestHead {
   pub headers: HeaderMap,
   /// The `:protocol` of an extended CONNECT over HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220), such as `websocket`.
   pub protocol: Option<String>,
+  /// A body follows whose length is not known, whatever the method and headers say.
+  pub streamed: bool,
 }
 
 impl RequestHead {
-  /// A head with no `:protocol`.
+  /// A head with no `:protocol`, whose body is the one its headers and method imply.
   pub fn new(method: Method, uri: Uri, version: Version, headers: HeaderMap) -> Self {
-    Self { method, uri, version, headers, protocol: None }
+    Self { method, uri, version, headers, protocol: None, streamed: false }
   }
 }
 

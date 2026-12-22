@@ -272,7 +272,7 @@ fn map_error(e: &::h2::Error) -> Error {
 }
 
 fn has_body(head: &RequestHead) -> bool {
-  if head.protocol.is_some() {
+  if head.protocol.is_some() || head.streamed {
     return true;
   }
   match head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
@@ -437,9 +437,9 @@ impl engine::Engine for Engine {
       return;
     }
     match self.ping_sent {
-      Some(sent) if now >= sent + timeout => self.end(Some(Error::Timeout), out),
+      Some(sent) if now >= crate::after(sent, timeout) => self.end(Some(Error::Timeout), out),
       Some(_) => {}
-      None if now >= self.last_read + interval => {
+      None if now >= crate::after(self.last_read, interval) => {
         let Some(pp) = self.ping_pong.as_mut() else { return };
         if pp.send_ping(Ping::opaque()).is_ok() {
           self.ping_sent = Some(now);
@@ -457,8 +457,8 @@ impl engine::Engine for Engine {
       return None;
     }
     Some(match self.ping_sent {
-      Some(sent) => sent + timeout,
-      None => self.last_read + interval,
+      Some(sent) => crate::after(sent, timeout),
+      None => crate::after(self.last_read, interval),
     })
   }
 

@@ -96,7 +96,7 @@ impl Dialer {
 #[cfg(feature = "http3")]
 fn dial_deadline(dialer: &Dialer, deadline: Option<Instant>) -> Option<Instant> {
   let Some(timeout) = dialer.connect_timeout else { return deadline };
-  let connect = Instant::now() + timeout;
+  let connect = crate::after(Instant::now(), timeout);
   Some(deadline.map_or(connect, |d| d.min(connect)))
 }
 
@@ -193,7 +193,7 @@ struct Failed {
 impl Opening {
   /// Opens a connection to one of `addrs`, within the connect timeout from `since`.
   pub(crate) fn new(dialer: &Dialer, key: &Key, addrs: Vec<SocketAddr>, since: Instant) -> Self {
-    let deadline = since + dialer.connect_cap();
+    let deadline = crate::after(since, dialer.connect_cap());
     Self { dialer: dialer.clone(), key: key.clone(), untried: addrs.into(), attempts: Vec::new(), last_start: since, deadline, repeat: true, failed: None }
   }
 
@@ -437,7 +437,7 @@ async fn lookup_async(host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
 #[cfg(feature = "http3")]
 fn h3_deadline(dialer: &Dialer, target: &H3Target, deadline: Option<Instant>) -> Result<Instant, Error> {
   let limit = if target.fallback { H3_FALLBACK_TIMEOUT } else { dialer.connect_cap() };
-  Ok(Instant::now() + remaining(dial_deadline(dialer, deadline), limit)?)
+  Ok(crate::after(Instant::now(), remaining(dial_deadline(dialer, deadline), limit)?))
 }
 
 /// A QUIC connection to `addr`, not yet through its handshake.

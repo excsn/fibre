@@ -9,7 +9,7 @@ use http::header::{CONTENT_LENGTH, HeaderName, HeaderValue, USER_AGENT};
 use http::{HeaderMap, Method, StatusCode, Uri, Version};
 
 use crate::Error;
-use crate::body::{AsyncBody, BodyState, SyncBody};
+use crate::body::{AsyncBody, BodyState, SyncBody, Upload};
 use crate::conn::Proto;
 use crate::dial::Dialer;
 use crate::engine::{Event, OpenError, RequestHead};
@@ -136,13 +136,13 @@ impl ClientBuilder {
     self
   }
 
-  /// The most redirects a request follows, 10 by default. 0 hands every redirect back as the response.
   /// The most time opening one connection may take: the name lookup on the async client, the TCP connect, a proxy tunnel and the TLS or QUIC handshake. A request's own deadline still applies when it comes sooner.
   pub fn connect_timeout(mut self, timeout: Duration) -> Self {
     self.connect_timeout = Some(timeout);
     self
   }
 
+  /// The most redirects a request follows, 10 by default. 0 hands every redirect back as the response.
   pub fn redirects(mut self, n: usize) -> Self {
     self.redirects = n;
     self
@@ -657,7 +657,9 @@ impl<M> RequestBuilder<M> {
       headers.insert(USER_AGENT, self.inner.user_agent.clone());
     }
     let caller_encoding = headers.contains_key(http::header::ACCEPT_ENCODING);
-    if self.inner.decompress && !caller_encoding {
+    // Part of an encoded body cannot be decoded, so a range is asked for as it is.
+    let decode = self.inner.decompress && !caller_encoding && !headers.contains_key(http::header::RANGE);
+    if decode {
       if let Some(accept) = crate::decode::accept_encoding() {
         headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static(accept));
       }
@@ -677,8 +679,7 @@ impl<M> RequestBuilder<M> {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(n));
       }
     }
-    let deadline = self.timeout.map(|t| Instant::now() + t);
-    let decode = self.inner.decompress && !caller_encoding;
+    let deadline = self.timeout.map(|t| crate::after(Instant::now(), t));
     let caller_cookie = headers.contains_key(http::header::COOKIE);
     Ok(Prepared { inner: self.inner, method: self.method, uri, headers, body: self.body, sends_body, key, deadline, decode, caller_cookie, protocol: self.protocol })
   }
@@ -731,10 +732,17 @@ fn is_redirect(status: StatusCode) -> bool {
   matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
 
+/// Whether a URL reference starts with a scheme (RFC 3986 section 3.1).
+fn has_scheme(reference: &str) -> bool {
+  let Some((scheme, _)) = reference.split_once(':') else { return false };
+  scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Resolves a `Location` against the URL that answered with it (RFC 3986 section 5.2).
 fn resolve(base: &Uri, location: &str) -> Result<Uri, Error> {
   let bad = |e: String| Error::Url(format!("redirect to {location}: {e}"));
-  if location.contains("://") {
+  let location = location.split_once('#').map_or(location, |(l, _)| l);
+  if has_scheme(location) {
     return location.parse().map_err(|e: http::uri::InvalidUri| bad(e.to_string()));
   }
   let scheme = base.scheme_str().unwrap_or("http");
@@ -787,6 +795,9 @@ impl Prepared {
       return Err(Error::TooManyRedirects);
     }
     let Ok(uri) = resolve(&self.uri, location) else { return Ok(None) };
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+      return Ok(None);
+    }
     let to_get = match status.as_u16() {
       303 => self.method != Method::HEAD,
       301 | 302 => self.method == Method::POST,
@@ -805,7 +816,7 @@ impl Prepared {
       }
     }
     if !crate::pool::same_origin(&uri, &self.uri) {
-      for name in [http::header::AUTHORIZATION, http::header::COOKIE, http::header::PROXY_AUTHORIZATION] {
+      for name in [http::header::AUTHORIZATION, http::header::COOKIE, http::header::PROXY_AUTHORIZATION, http::header::HOST] {
         next.headers.remove(name);
       }
       next.caller_cookie = false;
@@ -847,6 +858,7 @@ impl Prepared {
     }
     let mut head = RequestHead::new(self.method.clone(), self.uri.clone(), version, headers);
     head.protocol = self.protocol.clone();
+    head.streamed = self.sends_body && self.body.length().is_none();
     head
   }
 
@@ -905,10 +917,16 @@ impl Prepared {
   }
 }
 
+impl Attempt {
+  fn again(error: Error) -> Self {
+    Attempt::Retry { stale: !matches!(error, Error::Refused), error }
+  }
+}
+
 enum Attempt {
   Done(Response<BodyState>),
   /// The request failed on a connection and may be sent once more on another. `stale` when the connection turned out closed, which other idle ones may be too.
-  Retry { stale: bool },
+  Retry { error: Error, stale: bool },
   /// The connection had no room. Waiting for room does not count as an attempt.
   Requeue,
   Fail(Error),
@@ -943,12 +961,14 @@ fn send_once_sync(req: &Prepared) -> Result<Response<BodyState>, Error> {
   {
     let mut attempts = 0;
     let mut fresh = false;
+    let mut failed = Error::Closed;
     while attempts < ATTEMPTS {
       let lease = req.inner.pool.checkout_sync(&req.key, &req.inner.dialer, req.deadline, fresh)?;
       match attempt_sync(req, lease) {
         Attempt::Done(r) => return Ok(r),
-        Attempt::Retry { stale } => {
+        Attempt::Retry { error, stale } => {
           attempts += 1;
+          failed = error;
           fresh = stale;
         }
         Attempt::Requeue if req.deadline.is_some_and(|d| Instant::now() >= d) => return Err(Error::Timeout),
@@ -956,7 +976,7 @@ fn send_once_sync(req: &Prepared) -> Result<Response<BodyState>, Error> {
         Attempt::Fail(e) => return Err(e),
       }
     }
-    Err(Error::Closed)
+    Err(failed)
   }
 }
 
@@ -989,12 +1009,14 @@ async fn send_once_async(req: &Prepared) -> Result<Response<BodyState>, Error> {
   {
     let mut attempts = 0;
     let mut fresh = false;
+    let mut failed = Error::Closed;
     while attempts < ATTEMPTS {
       let lease = req.inner.pool.checkout_async(&req.key, &req.inner.dialer, req.deadline, fresh).await?;
       match attempt_async(req, lease).await {
         Attempt::Done(r) => return Ok(r),
-        Attempt::Retry { stale } => {
+        Attempt::Retry { error, stale } => {
           attempts += 1;
+          failed = error;
           fresh = stale;
         }
         Attempt::Requeue if req.deadline.is_some_and(|d| Instant::now() >= d) => return Err(Error::Timeout),
@@ -1002,7 +1024,7 @@ async fn send_once_async(req: &Prepared) -> Result<Response<BodyState>, Error> {
         Attempt::Fail(e) => return Err(e),
       }
     }
-    Err(Error::Closed)
+    Err(failed)
   }
 }
 
@@ -1016,7 +1038,7 @@ fn opened(req: &Prepared, lease: Lease, result: Result<crate::engine::ExchangeId
     Err(_) => {
       let retry = lease.reused || !req.sends_body;
       lease.release();
-      Err(if retry { Attempt::Retry { stale: true } } else { Attempt::Fail(Error::Closed) })
+      Err(if retry { Attempt::Retry { error: Error::Closed, stale: true } } else { Attempt::Fail(Error::Closed) })
     }
   }
 }
@@ -1033,7 +1055,7 @@ fn on_event(req: &Prepared, lease: Lease, id: crate::engine::ExchangeId, event: 
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      Err(if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) })
+      Err(if retry { Attempt::again(e) } else { Attempt::Fail(e) })
     }
   }
 }
@@ -1150,7 +1172,7 @@ fn attempt_sync(req: &Prepared, lease: Lease) -> Attempt {
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      return if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) };
+      return if retry { Attempt::again(e) } else { Attempt::Fail(e) };
     }
   }
   let mut lease = lease;
@@ -1192,15 +1214,16 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
     Ok(pair) => pair,
     Err(a) => return a,
   };
+  let mut upload = None;
   let mut unanswered = Unanswered { conn: lease.conn.clone(), id, armed: true };
   if req.protocol.is_some() {
-    tokio::spawn(stream_request_body(lease.conn.clone(), id, req.body.clone()));
+    upload = Some(Upload(tokio::spawn(stream_request_body(lease.conn.clone(), id, req.body.clone()))));
   } else if req.sends_body {
     if let Err(e) = send_request_body_async(req, &lease, id).await {
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      return if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) };
+      return if retry { Attempt::again(e) } else { Attempt::Fail(e) };
     }
   }
   let mut queued = std::collections::VecDeque::new();
@@ -1220,7 +1243,7 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
       req.note_alt_svc(&head.headers);
       let decoder = req.decoder(&mut head.headers);
       unanswered.armed = false;
-      let state = BodyState::new(lease, id, req.deadline, req.method == Method::HEAD, decoder, req.inner.max_response_size, queued);
+      let state = BodyState::new(lease, id, req.deadline, req.method == Method::HEAD, decoder, req.inner.max_response_size, queued).with_upload(upload);
       return Attempt::Done(Response::new(head.status, head.version, head.headers, state));
     }
     match on_event(req, lease, id, event) {
@@ -1274,6 +1297,10 @@ mod tests {
       ("/./g", "http://a/g"),
       ("/../g", "http://a/g"),
       ("https://other.test/x", "https://other.test/x"),
+      ("g#s", "http://a/b/c/g"),
+      ("#s", "http://a/b/c/d;p?q"),
+      ("g?y/./x", "http://a/b/c/g?y/./x"),
+      ("./g:h", "http://a/b/c/g:h"),
     ];
     for (reference, expected) in cases {
       assert_eq!(resolve(&base, reference).unwrap().to_string(), expected, "{reference}");

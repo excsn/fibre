@@ -16,7 +16,7 @@ pub(crate) fn accept_encoding() -> Option<&'static str> {
 
 pub(crate) enum Decoder {
   #[cfg(feature = "gzip")]
-  Gzip { inner: flate2::write::GzDecoder<Bounded>, fed: bool },
+  Gzip { inner: flate2::write::MultiGzDecoder<Bounded>, fed: bool },
   #[cfg(feature = "zstd")]
   Zstd(Box<Zstd>),
   #[cfg(not(any(feature = "gzip", feature = "zstd")))]
@@ -83,7 +83,7 @@ impl Decoder {
     #[allow(clippy::match_single_binding)]
     match value.trim().to_ascii_lowercase().as_str() {
       #[cfg(feature = "gzip")]
-      "gzip" | "x-gzip" => Some(Decoder::Gzip { inner: flate2::write::GzDecoder::new(Bounded::default()), fed: false }),
+      "gzip" | "x-gzip" => Some(Decoder::Gzip { inner: flate2::write::MultiGzDecoder::new(Bounded::default()), fed: false }),
       #[cfg(feature = "zstd")]
       "zstd" => Some(Decoder::Zstd(Box::new(Zstd {
         frame: ruzstd::decoding::FrameDecoder::new(),
