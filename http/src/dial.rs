@@ -1,9 +1,11 @@
 //! Opening a connection: resolve, connect, TLS and the engine the handshake agreed on.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::Error;
@@ -11,9 +13,12 @@ use crate::conn::{Conn, Proto};
 use crate::engine::Engine;
 use crate::io::Io;
 use crate::pool::Key;
-use crate::wait::{self, Registration};
+use crate::proxy::Tunnel;
+use crate::wait::{Interest, Registration};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an attempt may take before another starts beside it, the Connection Attempt Delay of RFC 8305 section 5.
+const BACKUP_AFTER: Duration = Duration::from_millis(250);
 /// How long an HTTP/3 handshake learnt from Alt-Svc may take before the origin is used over TCP instead.
 #[cfg(feature = "http3")]
 const H3_FALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -52,7 +57,7 @@ pub(crate) struct Dialer {
   pub h2_keep_alive: Option<(Duration, Duration)>,
   pub proxies: crate::proxy::Proxies,
   pub user_agent: String,
-  /// Bounds the whole dial. `None` leaves only the TCP connect bounded, by `CONNECT_TIMEOUT`.
+  /// Bounds the whole dial. `None` is `CONNECT_TIMEOUT`.
   pub connect_timeout: Option<Duration>,
   #[cfg(feature = "http3")]
   pub h3: Option<H3>,
@@ -81,13 +86,14 @@ fn remaining(deadline: Option<Instant>, cap: Duration) -> Result<Duration, Error
 }
 
 impl Dialer {
-  /// The most one TCP connect or QUIC handshake may take.
+  /// The most opening one connection may take.
   fn connect_cap(&self) -> Duration {
     self.connect_timeout.unwrap_or(CONNECT_TIMEOUT)
   }
 }
 
 /// The sooner of the request's deadline and the connect timeout's.
+#[cfg(feature = "http3")]
 fn dial_deadline(dialer: &Dialer, deadline: Option<Instant>) -> Option<Instant> {
   let Some(timeout) = dialer.connect_timeout else { return deadline };
   let connect = Instant::now() + timeout;
@@ -148,83 +154,211 @@ fn finish(dialer: &Dialer, key: &Key, io: Io, reg: Registration) -> Result<Arc<C
       return Err(Error::Protocol("HTTP/1.1 needs the http1 feature".into()));
     }
   };
-  Ok(Conn::new(engine, io, proto, reg))
+  Ok(Conn::new(engine, io, proto, reg)?)
 }
 
-pub(crate) fn dial_sync(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
-  let deadline = dial_deadline(dialer, deadline);
+/// The addresses a connection for `key` can go to.
+pub(crate) fn resolve_sync(key: &Key) -> Result<Vec<SocketAddr>, Error> {
+  Ok(endpoint(key).to_socket_addrs()?.collect())
+}
+
+/// [`resolve_sync`] without blocking, within the connect timeout and `deadline`.
+pub(crate) async fn resolve_async(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Vec<SocketAddr>, Error> {
   let (host, port) = endpoint(key);
-  let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-  let mut last = Error::Io(format!("no address for {host}"));
-  let mut sock = None;
-  for addr in addrs {
-    match TcpStream::connect_timeout(&addr, remaining(deadline, dialer.connect_cap())?) {
-      Ok(s) => {
-        sock = Some(s);
-        break;
-      }
-      Err(e) => last = e.into(),
-    }
+  match tokio::time::timeout(remaining(deadline, dialer.connect_cap())?, lookup_async(host, port)).await {
+    Ok(found) => found,
+    Err(_) => Err(Error::Timeout),
   }
-  let mut sock = sock.ok_or(last)?;
-  if let Some(via) = key.via.as_ref().filter(|v| v.tunnel) {
-    sock.set_nonblocking(true)?;
-    crate::proxy::connect_tunnel_sync(&mut sock, &via.proxy, &key.host, key.port, &dialer.user_agent, deadline)?;
-  }
-  let mut io = transport(dialer, key, sock)?;
-  while let Some(interest) = io.handshake().map_err(|e| Error::Tls(e.to_string()))? {
-    if !wait::block(io.fd(), interest, deadline)? {
-      return Err(Error::Timeout);
-    }
-  }
-  finish(dialer, key, io, Registration::default())
 }
 
-/// A connection being opened one step at a time by callers that do not wait for it.
+/// A connection being opened. It belongs to no caller: whoever needs it moves it on with `advance`, waits with `wait_sync` or `wait_async` and can hand it to another caller at any point.
 pub(crate) struct Opening {
-  step: Option<Step>,
   dialer: Dialer,
   key: Key,
+  untried: VecDeque<SocketAddr>,
+  attempts: Vec<Attempt>,
+  last_start: Instant,
   deadline: Instant,
+  /// Whether an attempt that is slow while no other address is left gets a second one at its own.
+  repeat: bool,
+  failed: Option<Failed>,
 }
 
-enum Step {
-  Connecting(TcpStream),
-  Handshaking(Io),
+struct Failed {
+  error: Error,
+  /// The address could not be connected to, so the next one is worth trying.
+  unreachable: bool,
 }
 
 impl Opening {
-  /// Starts connecting to the address `peer` is connected to, which needs no lookup.
-  pub(crate) fn start(dialer: &Dialer, key: &Key, peer: RawFd) -> io::Result<Self> {
-    let deadline = Instant::now() + dialer.connect_cap();
-    Ok(Self { step: Some(Step::Connecting(connect_beside(peer)?)), dialer: dialer.clone(), key: key.clone(), deadline })
+  /// Opens a connection to one of `addrs`, within the connect timeout from `since`.
+  pub(crate) fn new(dialer: &Dialer, key: &Key, addrs: Vec<SocketAddr>, since: Instant) -> Self {
+    let deadline = since + dialer.connect_cap();
+    Self { dialer: dialer.clone(), key: key.clone(), untried: addrs.into(), attempts: Vec::new(), last_start: since, deadline, repeat: true, failed: None }
+  }
+
+  /// Opens another connection to the address the socket `peer` is connected to, which needs no lookup.
+  pub(crate) fn beside(dialer: &Dialer, key: &Key, peer: RawFd) -> io::Result<Self> {
+    // SAFETY: the caller's connection keeps `peer` open. `ManuallyDrop` leaves closing it to that connection.
+    let sock = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(peer) });
+    Ok(Self { repeat: false, ..Self::new(dialer, key, vec![sock.peer_addr()?], Instant::now()) })
+  }
+
+  pub(crate) fn deadline(&self) -> Instant {
+    self.deadline
+  }
+
+  /// Whether a slow attempt gets another beside it.
+  fn has_backup(&self) -> bool {
+    !self.untried.is_empty() || (self.repeat && self.attempts.len() == 1)
+  }
+
+  fn next_addr(&mut self) -> Option<SocketAddr> {
+    self.untried.pop_front().or_else(|| {
+      let [running] = &self.attempts[..] else { return None };
+      std::mem::take(&mut self.repeat).then_some(running.addr)
+    })
   }
 
   /// Does what can be done without waiting. `None` while the connection is not open yet.
   pub(crate) fn advance(&mut self) -> Result<Option<Arc<Conn>>, Error> {
-    if Instant::now() >= self.deadline {
+    let now = Instant::now();
+    let mut i = 0;
+    while i < self.attempts.len() {
+      match self.attempts[i].advance(&self.dialer, &self.key) {
+        Ok(Some(conn)) => return Ok(Some(conn)),
+        Ok(None) => i += 1,
+        Err(failed) => {
+          self.attempts.remove(i);
+          self.failed = Some(failed);
+        }
+      }
+    }
+    if now >= self.deadline {
       return Err(Error::Timeout);
     }
     loop {
+      if self.attempts.is_empty() {
+        if let Some(failed) = self.failed.take_if(|f| !f.unreachable || self.untried.is_empty()) {
+          return Err(failed.error);
+        }
+      } else if !self.has_backup() || now < self.last_start + BACKUP_AFTER {
+        return Ok(None);
+      }
+      let Some(addr) = self.next_addr() else {
+        return Err(Error::Io(format!("no address for {}", endpoint(&self.key).0)));
+      };
+      self.last_start = now;
+      match connect(addr) {
+        Ok(sock) => self.attempts.push(Attempt { addr, reg: Registration::default(), step: Some(Step::Connecting(sock)), interest: Interest::WRITE }),
+        Err(e) => self.failed = Some(Failed { error: e.into(), unreachable: true }),
+      }
+    }
+  }
+
+  /// When there is something to do even if no socket is ready.
+  fn wake_at(&self, deadline: Option<Instant>) -> Instant {
+    let mut at = self.deadline;
+    if self.has_backup() {
+      at = at.min(self.last_start + BACKUP_AFTER);
+    }
+    deadline.map_or(at, |d| d.min(at))
+  }
+
+  /// Waits until `advance` has something to do or `deadline` passes.
+  pub(crate) fn wait_sync(&self, deadline: Option<Instant>) -> io::Result<()> {
+    let mut fds: Vec<_> = self
+      .attempts
+      .iter()
+      .filter_map(|a| Some(libc::pollfd { fd: a.fd()?, events: if a.interest.write { libc::POLLOUT } else { libc::POLLIN }, revents: 0 }))
+      .collect();
+    let left = self.wake_at(deadline).saturating_duration_since(Instant::now());
+    let timeout = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: `fds` is valid for its length.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+      let e = io::Error::last_os_error();
+      if e.kind() != io::ErrorKind::Interrupted {
+        return Err(e);
+      }
+    }
+    Ok(())
+  }
+
+  /// [`Opening::wait_sync`] on the tokio runtime.
+  pub(crate) async fn wait_async(&self, deadline: Option<Instant>) -> io::Result<()> {
+    let until = Some(self.wake_at(deadline));
+    let mut waits: Vec<_> = self.attempts.iter().filter_map(|a| Some(Box::pin(a.reg.wait(a.fd()?, a.interest, until)))).collect();
+    std::future::poll_fn(|cx| {
+      for wait in &mut waits {
+        if let Poll::Ready(ready) = wait.as_mut().poll(cx) {
+          return Poll::Ready(ready.map(|_| ()));
+        }
+      }
+      Poll::Pending
+    })
+    .await
+  }
+}
+
+/// One socket on its way to being a connection.
+struct Attempt {
+  addr: SocketAddr,
+  /// Ahead of `step`, so it goes before the socket it registers closes.
+  reg: Registration,
+  step: Option<Step>,
+  interest: Interest,
+}
+
+enum Step {
+  Connecting(TcpStream),
+  Tunnelling(TcpStream, Tunnel),
+  Handshaking(Io),
+}
+
+impl Attempt {
+  fn fd(&self) -> Option<RawFd> {
+    self.step.as_ref().map(|step| match step {
+      Step::Connecting(sock) | Step::Tunnelling(sock, _) => sock.as_raw_fd(),
+      Step::Handshaking(io) => io.fd(),
+    })
+  }
+
+  fn advance(&mut self, dialer: &Dialer, key: &Key) -> Result<Option<Arc<Conn>>, Failed> {
+    let reached = |error: Error| Failed { error, unreachable: false };
+    let unreachable = |e: io::Error| Failed { error: e.into(), unreachable: true };
+    loop {
       match self.step.take() {
         Some(Step::Connecting(sock)) => {
-          if !writable(sock.as_raw_fd())? {
+          if !writable(sock.as_raw_fd()).map_err(unreachable)? {
             self.step = Some(Step::Connecting(sock));
             return Ok(None);
           }
-          if let Some(e) = sock.take_error()? {
-            return Err(e.into());
+          if let Some(e) = sock.take_error().map_err(unreachable)? {
+            return Err(unreachable(e));
           }
-          self.step = Some(Step::Handshaking(transport(&self.dialer, &self.key, sock)?));
+          self.step = Some(match key.via.as_ref().filter(|v| v.tunnel) {
+            Some(via) => Step::Tunnelling(sock, Tunnel::new(&via.proxy, &key.host, key.port, &dialer.user_agent)),
+            None => Step::Handshaking(transport(dialer, key, sock).map_err(reached)?),
+          });
+        }
+        Some(Step::Tunnelling(sock, mut tunnel)) => {
+          if let Some(interest) = tunnel.advance(&sock).map_err(reached)? {
+            self.interest = interest;
+            self.step = Some(Step::Tunnelling(sock, tunnel));
+            return Ok(None);
+          }
+          self.reg.forget();
+          self.step = Some(Step::Handshaking(transport(dialer, key, sock).map_err(reached)?));
         }
         Some(Step::Handshaking(mut io)) => {
-          if io.handshake().map_err(|e| Error::Tls(e.to_string()))?.is_some() {
+          if let Some(interest) = io.handshake().map_err(|e| reached(Error::Tls(e.to_string())))? {
+            self.interest = interest;
             self.step = Some(Step::Handshaking(io));
             return Ok(None);
           }
-          return finish(&self.dialer, &self.key, io, Registration::default()).map(Some);
+          return finish(dialer, key, io, std::mem::take(&mut self.reg)).map(Some).map_err(reached);
         }
-        None => return Err(Error::Closed),
+        None => return Err(reached(Error::Closed)),
       }
     }
   }
@@ -243,15 +377,31 @@ fn writable(fd: RawFd) -> io::Result<bool> {
   }
 }
 
-/// A non-blocking socket connecting to the peer of the connected socket `peer`.
-fn connect_beside(peer: RawFd) -> io::Result<TcpStream> {
+/// A non-blocking socket connecting to `addr`.
+fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
   let check = |r: libc::c_int| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
-  // SAFETY: `addr` and `len` are valid for getpeername to fill and hold the address connect reads. `sock` owns the new descriptor.
+  // SAFETY: `sockaddr_storage` is large enough and aligned for either address and all zeroes is a valid one. `sock` owns the new descriptor.
   unsafe {
-    let mut addr: libc::sockaddr_storage = std::mem::zeroed();
-    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    check(libc::getpeername(peer, (&raw mut addr).cast(), &mut len))?;
-    let sock = TcpStream::from_raw_fd(check(libc::socket(addr.ss_family.into(), libc::SOCK_STREAM, 0))?);
+    let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+    let (family, len) = match addr {
+      SocketAddr::V4(v4) => {
+        let sin = &mut *(&raw mut storage).cast::<libc::sockaddr_in>();
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_port = v4.port().to_be();
+        sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+        (libc::AF_INET, size_of::<libc::sockaddr_in>())
+      }
+      SocketAddr::V6(v6) => {
+        let sin6 = &mut *(&raw mut storage).cast::<libc::sockaddr_in6>();
+        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        sin6.sin6_port = v6.port().to_be();
+        sin6.sin6_addr.s6_addr = v6.ip().octets();
+        sin6.sin6_flowinfo = v6.flowinfo();
+        sin6.sin6_scope_id = v6.scope_id();
+        (libc::AF_INET6, size_of::<libc::sockaddr_in6>())
+      }
+    };
+    let sock = TcpStream::from_raw_fd(check(libc::socket(family, libc::SOCK_STREAM, 0))?);
     let fd = sock.as_raw_fd();
     check(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
     #[cfg(target_vendor = "apple")]
@@ -260,7 +410,7 @@ fn connect_beside(peer: RawFd) -> io::Result<TcpStream> {
       check(libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const on).cast(), size_of::<libc::c_int>() as libc::socklen_t))?;
     }
     sock.set_nonblocking(true)?;
-    match check(libc::connect(fd, (&raw const addr).cast(), len)) {
+    match check(libc::connect(fd, (&raw const storage).cast(), len as libc::socklen_t)) {
       Err(e) if !matches!(e.raw_os_error(), Some(libc::EINPROGRESS | libc::EINTR)) => Err(e),
       _ => Ok(sock),
     }
@@ -284,41 +434,6 @@ async fn lookup_async(host: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
   Ok(tokio::net::lookup_host((host, port)).await?.collect())
 }
 
-pub(crate) async fn dial_async(dialer: &Dialer, key: &Key, deadline: Option<Instant>) -> Result<Arc<Conn>, Error> {
-  let deadline = dial_deadline(dialer, deadline);
-  let limit = remaining(deadline, dialer.connect_cap())?;
-  let (host, port) = endpoint(key);
-  let connect = async {
-    let mut last = Error::Io(format!("no address for {host}"));
-    for addr in lookup_async(host, port).await? {
-      match tokio::net::TcpStream::connect(addr).await {
-        Ok(s) => return Ok(s),
-        Err(e) => last = e.into(),
-      }
-    }
-    Err(last)
-  };
-  let sock = match tokio::time::timeout(limit, connect).await {
-    Ok(r) => r?,
-    Err(_) => return Err(Error::Timeout),
-  };
-  let mut sock = sock.into_std()?;
-  let reg = Registration::default();
-  if let Some(via) = key.via.as_ref().filter(|v| v.tunnel) {
-    sock.set_nonblocking(true)?;
-    let tunnel = crate::proxy::connect_tunnel_async(&mut sock, &reg, &via.proxy, &key.host, key.port, &dialer.user_agent, deadline).await;
-    reg.forget();
-    tunnel?;
-  }
-  let mut io = transport(dialer, key, sock)?;
-  while let Some(interest) = io.handshake().map_err(|e| Error::Tls(e.to_string()))? {
-    if !reg.wait(io.fd(), interest, deadline).await? {
-      return Err(Error::Timeout);
-    }
-  }
-  finish(dialer, key, io, reg)
-}
-
 #[cfg(feature = "http3")]
 fn h3_deadline(dialer: &Dialer, target: &H3Target, deadline: Option<Instant>) -> Result<Instant, Error> {
   let limit = if target.fallback { H3_FALLBACK_TIMEOUT } else { dialer.connect_cap() };
@@ -333,7 +448,7 @@ fn h3_conn(h3: &H3, key: &Key, addr: SocketAddr, reg: Registration) -> Result<Ar
   sock.connect(addr)?;
   sock.set_nonblocking(true)?;
   let engine = crate::h3::Engine::new(h3.quic.clone(), &key.host, addr, Instant::now())?;
-  Ok(Conn::new(Box::new(engine), Io::Udp(sock), Proto::H3, reg))
+  Ok(Conn::new(Box::new(engine), Io::Udp(sock), Proto::H3, reg)?)
 }
 
 #[cfg(feature = "http3")]

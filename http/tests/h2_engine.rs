@@ -249,6 +249,11 @@ fn silent() -> (Handler, Rc<RefCell<Vec<SendResponse<Bytes>>>>) {
 }
 
 #[test]
+fn an_engine_that_has_sent_nothing_has_room_for_its_first_exchange() {
+  assert_eq!(Engine::new().capacity(), Capacity::Shared { open: 0, max: 1 });
+}
+
+#[test]
 fn get_round_trip() {
   let mut h = Harness::new(None, respond_with(b"hello"));
   let id = h.open(Method::GET, "/", &[]).unwrap();

@@ -371,6 +371,8 @@ pub(crate) struct Conn {
   max: AtomicUsize,
   /// Blocking callers with a request on this connection.
   pub(crate) blocking: AtomicUsize,
+  /// Callers holding this connection. The pool raises it under the host's lock, so a connection found there with none stays idle while that lock is held.
+  pub(crate) leases: AtomicUsize,
   idle_since: crate::sync::Mutex<Instant>,
 }
 
@@ -378,11 +380,11 @@ type Check<R> = fn(&mut State, ExchangeId) -> Option<R>;
 type Guard<'a> = fibre::sync::MutexGuard<'a, State>;
 
 impl Conn {
-  pub(crate) fn new(engine: Box<dyn Engine + Send>, io: Io, proto: Proto, reg: Registration) -> Arc<Conn> {
+  pub(crate) fn new(engine: Box<dyn Engine + Send>, io: Io, proto: Proto, reg: Registration) -> std::io::Result<Arc<Conn>> {
     let waitable = io.waitable();
-    let writer = io.writer().expect("a connected socket can be cloned for writing");
+    let writer = io.writer()?;
     let (wire, read_len) = if io.is_datagram() { (Wire::Datagrams(VecDeque::new()), DATAGRAM_MAX) } else { (Wire::Stream(BytesMut::new()), READ_CHUNK) };
-    Arc::new(Conn {
+    Ok(Arc::new(Conn {
       reg,
       writer,
       st: HybridMutex::new(State {
@@ -409,8 +411,9 @@ impl Conn {
       open: AtomicUsize::new(0),
       max: AtomicUsize::new(1),
       blocking: AtomicUsize::new(0),
+      leases: AtomicUsize::new(0),
       idle_since: crate::sync::Mutex::new(Instant::now()),
-    })
+    }))
   }
 
   pub(crate) fn is_closed(&self) -> bool {
@@ -446,20 +449,21 @@ impl Conn {
     *self.idle_since.lock() = Instant::now();
   }
 
-  /// Whether an idle HTTP/1 connection can be handed out. It is peeked only when idle at least `peek_after`.
-  pub(crate) fn usable(&self, peek_after: std::time::Duration, idle_timeout: std::time::Duration) -> bool {
-    if self.is_closed() {
-      return false;
+  pub(crate) fn idle_for(&self) -> std::time::Duration {
+    self.idle_since.lock().elapsed()
+  }
+
+  /// Takes in whatever arrived on an idle connection and says whether it can carry another request. A close, a GOAWAY or bytes nobody asked for over HTTP/1.1 rule it out.
+  pub(crate) fn alive(&self) -> bool {
+    let Some(mut st) = self.st.try_lock() else { return !self.is_closed() };
+    st.turn();
+    if st.engine.next_deadline().is_some_and(|d| d <= Instant::now()) {
+      st.tick();
     }
-    let idle = self.idle_since.lock().elapsed();
-    if idle >= idle_timeout {
-      return false;
-    }
-    if idle >= peek_after {
-      let Some(st) = self.st.try_lock() else { return false };
-      return !st.closed && !st.io.idle_unusable();
-    }
-    true
+    self.note(&st);
+    let alive = !st.closed && !st.going_away && (self.proto != Proto::H1 || st.input.is_empty());
+    self.release(st);
+    alive
   }
 
   /// Drops the lock, first writing out sealed bytes if nobody else is: write combining. Bytes sealed by others while this writes go out in the next round. A full socket leaves the rest in `wire` for the leader, which then waits for writable.
@@ -993,7 +997,7 @@ mod model {
 
   fn connection() -> (Arc<Conn>, Arc<Pipe>) {
     let pipe = Arc::new(Pipe::default());
-    let conn = Conn::new(Box::new(Mock { open: HashSet::new(), next: 0 }), Io::Model(pipe.clone()), Proto::H2, Registration::default());
+    let conn = Conn::new(Box::new(Mock { open: HashSet::new(), next: 0 }), Io::Model(pipe.clone()), Proto::H2, Registration::default()).unwrap();
     (conn, pipe)
   }
 

@@ -2,10 +2,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Instant;
 
 use crate::Error;
-use crate::wait::{self, Interest};
+use crate::wait::Interest;
 
 /// A proxy at `http://[user:pass@]host[:port]`. Only HTTP proxies are supported.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -144,78 +143,44 @@ fn connect_status(head: &[u8]) -> Result<(), Error> {
   }
 }
 
-/// Opens a `CONNECT` tunnel to `host:port` over `sock`, which is connected to the proxy and non-blocking.
-pub(crate) fn connect_tunnel_sync(sock: &mut TcpStream, proxy: &Proxy, host: &str, port: u16, user_agent: &str, deadline: Option<Instant>) -> Result<(), Error> {
-  use std::os::fd::AsRawFd;
-  let request = connect_request(proxy, host, port, user_agent);
-  let fd = sock.as_raw_fd();
-  let mut out = request.as_bytes();
-  while !out.is_empty() {
-    match sock.write(out) {
-      Ok(n) => out = &out[n..],
-      Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-        if !wait::block(fd, Interest::WRITE, deadline)? {
-          return Err(Error::Timeout);
-        }
-      }
-      Err(e) => return Err(e.into()),
-    }
-  }
-  let mut head = Vec::new();
-  let mut byte = [0u8; 1];
-  while !head.ends_with(b"\r\n\r\n") {
-    if head.len() > 16 * 1024 {
-      return Err(Error::Protocol("proxy CONNECT reply head too large".into()));
-    }
-    match sock.read(&mut byte) {
-      Ok(0) => return Err(Error::Protocol("proxy closed during CONNECT".into())),
-      Ok(_) => head.push(byte[0]),
-      Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-        if !wait::block(fd, Interest::READ, deadline)? {
-          return Err(Error::Timeout);
-        }
-      }
-      Err(e) => return Err(e.into()),
-    }
-  }
-  connect_status(&head)
+/// A `CONNECT` tunnel being opened over a non-blocking socket connected to the proxy.
+pub(crate) struct Tunnel {
+  request: Vec<u8>,
+  sent: usize,
+  head: Vec<u8>,
 }
 
-/// The async form of [`connect_tunnel_sync`], waiting through `reg`.
-pub(crate) async fn connect_tunnel_async(sock: &mut TcpStream, reg: &crate::wait::Registration, proxy: &Proxy, host: &str, port: u16, user_agent: &str, deadline: Option<Instant>) -> Result<(), Error> {
-  use std::os::fd::AsRawFd;
-  let request = connect_request(proxy, host, port, user_agent);
-  let fd = sock.as_raw_fd();
-  let mut out = request.as_bytes();
-  while !out.is_empty() {
-    match sock.write(out) {
-      Ok(n) => out = &out[n..],
-      Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-        if !reg.wait(fd, Interest::WRITE, deadline).await? {
-          return Err(Error::Timeout);
-        }
-      }
-      Err(e) => return Err(e.into()),
-    }
+impl Tunnel {
+  pub(crate) fn new(proxy: &Proxy, host: &str, port: u16, user_agent: &str) -> Self {
+    Self { request: connect_request(proxy, host, port, user_agent).into_bytes(), sent: 0, head: Vec::new() }
   }
-  let mut head = Vec::new();
-  let mut byte = [0u8; 1];
-  while !head.ends_with(b"\r\n\r\n") {
-    if head.len() > 16 * 1024 {
-      return Err(Error::Protocol("proxy CONNECT reply head too large".into()));
-    }
-    match sock.read(&mut byte) {
-      Ok(0) => return Err(Error::Protocol("proxy closed during CONNECT".into())),
-      Ok(_) => head.push(byte[0]),
-      Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-        if !reg.wait(fd, Interest::READ, deadline).await? {
-          return Err(Error::Timeout);
-        }
+
+  /// Does what can be done without waiting. Returns what to wait for, or `None` once the tunnel is open.
+  pub(crate) fn advance(&mut self, mut sock: &TcpStream) -> Result<Option<Interest>, Error> {
+    while self.sent < self.request.len() {
+      match sock.write(&self.request[self.sent..]) {
+        Ok(n) => self.sent += n,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::WRITE)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+        Err(e) => return Err(e.into()),
       }
-      Err(e) => return Err(e.into()),
     }
+    let mut byte = [0u8; 1];
+    while !self.head.ends_with(b"\r\n\r\n") {
+      if self.head.len() > 16 * 1024 {
+        return Err(Error::Protocol("proxy CONNECT reply head too large".into()));
+      }
+      match sock.read(&mut byte) {
+        Ok(0) => return Err(Error::Protocol("proxy closed during CONNECT".into())),
+        Ok(_) => self.head.push(byte[0]),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(Interest::READ)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+        Err(e) => return Err(e.into()),
+      }
+    }
+    connect_status(&self.head)?;
+    Ok(None)
   }
-  connect_status(&head)
 }
 
 fn percent_decode(s: &str) -> String {

@@ -841,8 +841,8 @@ impl Prepared {
 
 enum Attempt {
   Done(Response<BodyState>),
-  /// The request failed on a connection and may be sent once more on another.
-  Retry,
+  /// The request failed on a connection and may be sent once more on another. `stale` when the connection turned out closed, which other idle ones may be too.
+  Retry { stale: bool },
   /// The connection had no room. Waiting for room does not count as an attempt.
   Requeue,
   Fail(Error),
@@ -876,11 +876,15 @@ impl RequestBuilder<Blocking> {
 fn send_once_sync(req: &Prepared) -> Result<Response<BodyState>, Error> {
   {
     let mut attempts = 0;
+    let mut fresh = false;
     while attempts < ATTEMPTS {
-      let lease = req.inner.pool.checkout_sync(&req.key, &req.inner.dialer, req.deadline)?;
+      let lease = req.inner.pool.checkout_sync(&req.key, &req.inner.dialer, req.deadline, fresh)?;
       match attempt_sync(req, lease) {
         Attempt::Done(r) => return Ok(r),
-        Attempt::Retry => attempts += 1,
+        Attempt::Retry { stale } => {
+          attempts += 1;
+          fresh = stale;
+        }
         Attempt::Requeue if req.deadline.is_some_and(|d| Instant::now() >= d) => return Err(Error::Timeout),
         Attempt::Requeue => {}
         Attempt::Fail(e) => return Err(e),
@@ -918,11 +922,15 @@ impl RequestBuilder<Async> {
 async fn send_once_async(req: &Prepared) -> Result<Response<BodyState>, Error> {
   {
     let mut attempts = 0;
+    let mut fresh = false;
     while attempts < ATTEMPTS {
-      let lease = req.inner.pool.checkout_async(&req.key, &req.inner.dialer, req.deadline).await?;
+      let lease = req.inner.pool.checkout_async(&req.key, &req.inner.dialer, req.deadline, fresh).await?;
       match attempt_async(req, lease).await {
         Attempt::Done(r) => return Ok(r),
-        Attempt::Retry => attempts += 1,
+        Attempt::Retry { stale } => {
+          attempts += 1;
+          fresh = stale;
+        }
         Attempt::Requeue if req.deadline.is_some_and(|d| Instant::now() >= d) => return Err(Error::Timeout),
         Attempt::Requeue => {}
         Attempt::Fail(e) => return Err(e),
@@ -942,7 +950,7 @@ fn opened(req: &Prepared, lease: Lease, result: Result<crate::engine::ExchangeId
     Err(_) => {
       let retry = lease.reused || !req.sends_body;
       lease.release();
-      Err(if retry { Attempt::Retry } else { Attempt::Fail(Error::Closed) })
+      Err(if retry { Attempt::Retry { stale: true } } else { Attempt::Fail(Error::Closed) })
     }
   }
 }
@@ -959,7 +967,7 @@ fn on_event(req: &Prepared, lease: Lease, id: crate::engine::ExchangeId, event: 
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      Err(if retry { Attempt::Retry } else { Attempt::Fail(e) })
+      Err(if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) })
     }
   }
 }
@@ -1041,7 +1049,7 @@ fn attempt_sync(req: &Prepared, lease: Lease) -> Attempt {
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      return if retry { Attempt::Retry } else { Attempt::Fail(e) };
+      return if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) };
     }
   }
   let mut lease = lease;
@@ -1091,7 +1099,7 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
       let retry = req.retry(&e, &lease, false);
       lease.conn.reset(id);
       lease.release();
-      return if retry { Attempt::Retry } else { Attempt::Fail(e) };
+      return if retry { Attempt::Retry { stale: !matches!(e, Error::Refused) } } else { Attempt::Fail(e) };
     }
   }
   let mut queued = std::collections::VecDeque::new();

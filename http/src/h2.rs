@@ -234,8 +234,9 @@ impl Engine {
     }
   }
 
+  /// Before the first exchange starts the connection there is room for that one.
   fn max_streams(&self) -> usize {
-    self.conn.as_ref().map(|c| c.max_concurrent_send_streams()).unwrap_or(0)
+    self.conn.as_ref().map(|c| c.max_concurrent_send_streams()).unwrap_or(1)
   }
 }
 

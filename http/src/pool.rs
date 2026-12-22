@@ -1,22 +1,26 @@
-//! Connections by origin. Idle HTTP/1 connections wait in a bounded fibre channel that blocking and async callers both receive from. HTTP/2 and HTTP/3 connections are shared while they have room.
+//! Connections by origin. The pool owns each one from its first connect to its close. Idle HTTP/1 connections wait for the next caller, the last used first. HTTP/2 and HTTP/3 connections are shared while they have room.
+//!
+//! A connection being opened belongs to the pool too. A caller moves it on while it waits for it and leaves it to the others when it gives up. Requests do all the work except closing connections that sat idle past their timeout, which a thread does. It runs only while the pool holds connections.
 //!
 //! An origin that advertised HTTP/3 with `Alt-Svc` gets its next connection over QUIC, while its TCP connections keep serving. A QUIC dial that fails marks the alternative broken for a while and the request goes over TCP.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use crate::sync::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use crate::sync::{AtomicBool, AtomicUsize, Mutex, Ordering, Thread, thread};
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
-use fibre::mpmc;
 use fibre::sync::HybridMutex;
 
 use crate::Error;
 use crate::conn::{Conn, Proto};
-use crate::dial::{self, Dialer, H3Target};
+use crate::dial::{self, Dialer, H3Target, Opening};
 use crate::notify::Notify;
 
 /// The longest a waiter sleeps before looking again even without a notify.
 const WAIT_LIMIT: Duration = Duration::from_millis(100);
+/// The shortest sleep of the thread that closes idle connections.
+const CLOSER_MIN: Duration = Duration::from_millis(50);
 /// Blocking callers that share an HTTP/2 connection before the pool opens another. They take turns at its lock, which costs more the more of them wait.
 const BLOCKING_PER_CONN: usize = 8;
 /// How long an HTTP/3 alternative stays unused after its first failed dial. Each further failure in a row doubles it, up to 64 times.
@@ -68,24 +72,55 @@ impl Key {
 }
 
 struct Host {
-  idle_tx: mpmc::Sender<Arc<Conn>>,
-  idle_rx: mpmc::Receiver<Arc<Conn>>,
+  state: Mutex<HostState>,
   /// Raised when a connection may have become free: a dial ended, a lease came back or a connection closed.
   notify: Notify,
-  count: AtomicUsize,
-  dialing: AtomicUsize,
-  /// What the last dial to this origin agreed: 0 not known yet, 1 HTTP/1.1, 2 HTTP/2, 3 HTTP/3.
-  proto: AtomicU8,
-  shared: HybridMutex<Vec<Arc<Conn>>>,
-  /// Opening another connection for blocking callers failed. They stay on the open ones until a dial succeeds.
-  spread_failed: AtomicBool,
   /// Another connection for blocking callers is being opened. Kept out of `dialing`, so callers who find every connection full do not wait for it.
   spreading: AtomicBool,
-  opening: crate::sync::Mutex<Option<dial::Opening>>,
+  spread: Mutex<Option<Opening>>,
+}
+
+#[derive(Default)]
+struct HostState {
+  /// HTTP/1 connections nobody is using, the last used at the end.
+  idle: Vec<Arc<Conn>>,
+  /// Every HTTP/2 and HTTP/3 connection.
+  shared: Vec<Arc<Conn>>,
+  /// Connections being opened that their callers gave up on.
+  left: Vec<Opening>,
+  /// Connections open or being opened.
+  count: usize,
+  dialing: usize,
+  /// What the last dial agreed.
+  proto: Option<Proto>,
+  /// Dials that failed and what the last one failed with. A caller that waited for a dial fails with it.
+  failures: u64,
+  error: Option<Error>,
+  /// Opening another connection for blocking callers failed. They stay on the open ones until a dial succeeds.
+  spread_failed: bool,
   /// A QUIC dial is under way, so another caller does not start one.
-  h3_dialing: AtomicBool,
+  h3_dialing: bool,
   #[cfg_attr(not(feature = "http3"), allow(dead_code))]
-  alt: crate::sync::Mutex<Alt>,
+  alt: Alt,
+}
+
+impl HostState {
+  fn take_place(&mut self, max: usize) -> bool {
+    let room = self.count < max;
+    if room {
+      self.count += 1;
+    }
+    room
+  }
+
+  /// Drops the attempts nobody finished in time.
+  fn drop_overdue(&mut self, now: Instant) {
+    let before = self.left.len();
+    self.left.retain(|o| now < o.deadline());
+    let overdue = before - self.left.len();
+    self.count -= overdue;
+    self.dialing -= overdue;
+  }
 }
 
 /// What the origin advertised with `Alt-Svc`.
@@ -99,6 +134,13 @@ struct Alt {
   failures: u32,
 }
 
+impl Alt {
+  /// Whether there is still something here to remember.
+  fn known(&self, now: Instant) -> bool {
+    self.h3.as_ref().is_some_and(|(_, _, expires)| now < *expires)
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct PoolBuilder {
   max_per_host: usize,
@@ -108,7 +150,7 @@ pub struct PoolBuilder {
 
 impl Default for PoolBuilder {
   fn default() -> Self {
-    Self { max_per_host: 32, idle_timeout: Duration::from_secs(90), peek_after: Duration::from_secs(1) }
+    Self { max_per_host: 32, idle_timeout: Duration::from_secs(90), peek_after: Duration::ZERO }
   }
 }
 
@@ -119,19 +161,20 @@ impl PoolBuilder {
     self
   }
 
+  /// An idle connection is closed once it has been idle this long.
   pub fn idle_timeout(mut self, d: Duration) -> Self {
     self.idle_timeout = d;
     self
   }
 
-  /// An idle HTTP/1 connection is peeked for a server close before reuse once it has been idle this long.
+  /// An idle connection is checked for a server close before reuse once it has been idle this long.
   pub fn peek_after(mut self, d: Duration) -> Self {
     self.peek_after = d;
     self
   }
 
   pub fn build(self) -> Pool {
-    Pool { inner: Arc::new(PoolInner { hosts: HybridMutex::new(HashMap::new()), config: self, opened: AtomicUsize::new(0) }) }
+    Pool { inner: Arc::new(PoolInner { hosts: HybridMutex::new(HashMap::new()), config: self, opened: AtomicUsize::new(0), closer: Mutex::new(None) }) }
   }
 }
 
@@ -139,6 +182,16 @@ struct PoolInner {
   hosts: HybridMutex<HashMap<Key, Arc<Host>>>,
   config: PoolBuilder,
   opened: AtomicUsize,
+  /// The thread that closes idle connections, while it runs.
+  closer: Mutex<Option<Thread>>,
+}
+
+impl Drop for PoolInner {
+  fn drop(&mut self) {
+    if let Some(closer) = self.closer.lock().take() {
+      closer.unpark();
+    }
+  }
 }
 
 /// Connections shared by every client built from it, blocking and async alike.
@@ -164,6 +217,7 @@ pub(crate) struct Lease {
 
 impl Lease {
   fn new(conn: Arc<Conn>, host: Arc<Host>, reused: bool) -> Self {
+    conn.leases.fetch_add(1, Ordering::AcqRel);
     Self { conn, host, reused, released: false, blocking: false }
   }
 
@@ -177,17 +231,6 @@ impl Lease {
   /// Returns an HTTP/1 connection to the idle set, or drops a closed one.
   pub(crate) fn release(mut self) {
     self.released = true;
-    if self.conn.proto == Proto::H1 {
-      if self.conn.is_closed() {
-        self.host.count.fetch_sub(1, Ordering::AcqRel);
-      } else {
-        self.conn.mark_idle();
-        if self.host.idle_tx.try_send(self.conn.clone()).is_err() {
-          self.host.count.fetch_sub(1, Ordering::AcqRel);
-        }
-      }
-    }
-    self.host.notify.notify_all();
   }
 }
 
@@ -197,17 +240,21 @@ impl Drop for Lease {
     if self.blocking {
       self.conn.blocking.fetch_sub(1, Ordering::AcqRel);
     }
-    if self.released {
-      return;
-    }
+    self.conn.mark_idle();
+    self.conn.leases.fetch_sub(1, Ordering::AcqRel);
     if self.conn.proto == Proto::H1 {
-      self.host.count.fetch_sub(1, Ordering::AcqRel);
+      let mut st = self.host.state.lock();
+      if self.released && !self.conn.is_closed() {
+        st.idle.push(self.conn.clone());
+      } else {
+        st.count -= 1;
+      }
     }
     self.host.notify.notify_all();
   }
 }
 
-/// The place `reserve` took for a dial in progress. Dropped with the dial, as when the caller's future is dropped, it gives the place back.
+/// The place `find` took for a dial that has no `Opening` yet. Dropped, as when the caller's future is dropped, it gives the place back.
 struct Reservation<'a> {
   host: &'a Host,
   h3: bool,
@@ -215,18 +262,61 @@ struct Reservation<'a> {
 
 impl Drop for Reservation<'_> {
   fn drop(&mut self) {
-    if self.h3 {
-      self.host.h3_dialing.store(false, Ordering::Release);
+    {
+      let mut st = self.host.state.lock();
+      if self.h3 {
+        st.h3_dialing = false;
+      }
+      st.count -= 1;
+      st.dialing -= 1;
     }
-    self.host.count.fetch_sub(1, Ordering::AcqRel);
-    self.host.dialing.fetch_sub(1, Ordering::AcqRel);
     self.host.notify.notify_all();
   }
+}
+
+/// A connection being opened, in the hands of the caller moving it on. A caller that gives up leaves it to the others.
+struct Driving<'a> {
+  pool: &'a Pool,
+  host: &'a Host,
+  opening: Option<Opening>,
+}
+
+impl Driving<'_> {
+  /// Moves the opening on. `None` while it is not over.
+  fn advance(&mut self) -> Option<Result<Arc<Conn>, Error>> {
+    let result = self.opening.as_mut()?.advance().transpose()?;
+    self.opening = None;
+    Some(result)
+  }
+}
+
+impl Drop for Driving<'_> {
+  fn drop(&mut self) {
+    if let Some(opening) = self.opening.take() {
+      self.host.state.lock().left.push(opening);
+      self.host.notify.notify_all();
+      self.pool.tend();
+    }
+  }
+}
+
+/// What a caller is after and what it last waited for.
+struct Wanted {
+  h3: Option<H3Target>,
+  /// Counts among the blocking callers that spread over HTTP/2 connections.
+  spreads: bool,
+  /// An idle connection just turned out closed, so no idle one will do.
+  fresh: bool,
+  /// The count of failed dials when the caller started waiting for a dial.
+  joined: Option<u64>,
 }
 
 enum Found {
   Lease(Lease),
   Dial,
+  /// A connection being opened that another caller gave up on. `joined` when this caller was already waiting for it.
+  Resume { opening: Box<Opening>, joined: bool },
+  Fail(Error),
   /// A lease on an open HTTP/2 connection, with a place taken for another one to open beside it.
   Spread(Lease),
   #[cfg_attr(not(feature = "http3"), allow(dead_code))]
@@ -249,49 +339,34 @@ impl Pool {
     hosts
       .entry(key.clone())
       .or_insert_with(|| {
-        let (idle_tx, idle_rx) = mpmc::bounded(self.inner.config.max_per_host);
-        Arc::new(Host {
-          idle_tx,
-          idle_rx,
-          notify: Notify::default(),
-          count: AtomicUsize::new(0),
-          dialing: AtomicUsize::new(0),
-          proto: AtomicU8::new(0),
-          shared: HybridMutex::new(Vec::new()),
-          spread_failed: AtomicBool::new(false),
-          spreading: AtomicBool::new(false),
-          opening: crate::sync::Mutex::new(None),
-          h3_dialing: AtomicBool::new(false),
-          alt: crate::sync::Mutex::new(Alt::default()),
-        })
+        Arc::new(Host { state: Mutex::new(HostState::default()), notify: Notify::default(), spreading: AtomicBool::new(false), spread: Mutex::new(None) })
       })
       .clone()
   }
 
+  /// Whether a connection nobody is using can be handed out.
   fn usable(&self, conn: &Conn) -> bool {
-    conn.usable(self.inner.config.peek_after, self.inner.config.idle_timeout)
-  }
-
-  /// Counts one more connection to `host`, if the per-host limit leaves room.
-  fn take_place(&self, host: &Host) -> bool {
-    let max = self.inner.config.max_per_host;
-    host.count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).is_ok()
+    let idle = conn.idle_for();
+    !conn.is_closed() && idle < self.inner.config.idle_timeout && (idle < self.inner.config.peek_after || conn.alive())
   }
 
   /// Starts another HTTP/2 connection beside `conn`, in the place `find` took for it.
   fn spread(&self, host: &Host, conn: &Conn, key: &Key, dialer: &Dialer) {
-    match conn.fd().map(|fd| dial::Opening::start(dialer, key, fd)) {
-      Some(Ok(opening)) => *host.opening.lock() = Some(opening),
+    match conn.fd().map(|fd| Opening::beside(dialer, key, fd)) {
+      Some(Ok(opening)) => {
+        *host.spread.lock() = Some(opening);
+        self.advance(host);
+      }
       _ => self.spread_done(host, None),
     }
   }
 
-  /// Moves a connection being opened on without waiting for it. Every checkout does, so one that stalls gives its place back at its deadline.
+  /// Moves a connection being opened for blocking callers on without waiting for it. Every checkout does, so one that stalls gives its place back at its deadline.
   fn advance(&self, host: &Host) {
     if !host.spreading.load(Ordering::Acquire) {
       return;
     }
-    let Some(mut slot) = host.opening.try_lock() else { return };
+    let Some(mut slot) = host.spread.try_lock() else { return };
     let Some(opening) = slot.as_mut() else { return };
     let conn = match opening.advance() {
       Ok(None) => return,
@@ -303,27 +378,79 @@ impl Pool {
   }
 
   fn spread_done(&self, host: &Host, conn: Option<Arc<Conn>>) {
-    match conn {
-      Some(conn) => {
-        self.inner.opened.fetch_add(1, Ordering::Relaxed);
-        host.shared.lock().push(conn);
-      }
-      None => {
-        host.count.fetch_sub(1, Ordering::AcqRel);
-        host.spread_failed.store(true, Ordering::Release);
+    {
+      let mut st = host.state.lock();
+      match conn {
+        Some(conn) => {
+          self.inner.opened.fetch_add(1, Ordering::Relaxed);
+          st.shared.push(conn);
+        }
+        None => {
+          st.count -= 1;
+          st.spread_failed = true;
+        }
       }
     }
     host.spreading.store(false, Ordering::Release);
     host.notify.notify_all();
   }
 
-  /// Takes a slot for a new connection to `host`, if the per-host limit leaves one.
-  fn reserve(&self, host: &Host) -> bool {
-    if self.take_place(host) {
-      host.dialing.fetch_add(1, Ordering::AcqRel);
-      return true;
+  /// Starts the thread that closes idle connections, unless it is running.
+  fn tend(&self) {
+    let mut closer = self.inner.closer.lock();
+    if closer.is_none() {
+      let pool = Arc::downgrade(&self.inner);
+      // Without the thread an expired connection still closes when the next request to its host finds it.
+      *closer = thread::Builder::new().name("fibre_http idle".into()).spawn(move || close_idle(pool)).ok().map(|t| t.thread().clone());
     }
-    false
+  }
+
+  /// Closes what has expired and forgets hosts with nothing left. Returns when to look again. `None` when the pool holds nothing, with the thread's end recorded.
+  fn sweep(&self) -> Option<Duration> {
+    let now = Instant::now();
+    let timeout = self.inner.config.idle_timeout;
+    let mut next = timeout;
+    let hosts: Vec<_> = self.inner.hosts.lock().values().cloned().collect();
+    for host in hosts {
+      let mut expired = Vec::new();
+      {
+        let mut st = host.state.lock();
+        let mut keep = |conn: &Arc<Conn>| {
+          if conn.leases.load(Ordering::Acquire) > 0 {
+            return true;
+          }
+          let idle = conn.idle_for();
+          let keep = idle < timeout && !conn.is_closed();
+          if keep {
+            next = next.min(timeout - idle);
+          } else {
+            expired.push(conn.clone());
+          }
+          keep
+        };
+        st.idle.retain(&mut keep);
+        st.shared.retain(&mut keep);
+        st.count -= expired.len();
+        st.drop_overdue(now);
+        next = st.left.iter().map(|o| o.deadline().saturating_duration_since(now)).fold(next, Duration::min);
+      }
+      if !expired.is_empty() {
+        host.notify.notify_all();
+      }
+    }
+    let mut closer = self.inner.closer.lock();
+    let mut hosts = self.inner.hosts.lock();
+    let mut held = false;
+    hosts.retain(|_, host| {
+      let st = host.state.lock();
+      held |= st.count > 0;
+      st.count > 0 || Arc::strong_count(host) > 1 || st.alt.known(now)
+    });
+    if !held {
+      *closer = None;
+      return None;
+    }
+    Some(next.max(CLOSER_MIN))
   }
 
   /// Where an HTTP/3 connection for `key` would go: everywhere with prior knowledge, otherwise to a fresh Alt-Svc alternative not marked broken.
@@ -341,7 +468,8 @@ impl Pool {
       if !h3.alt_svc {
         return None;
       }
-      let alt = host.alt.lock();
+      let st = host.state.lock();
+      let alt = &st.alt;
       let now = Instant::now();
       if alt.broken_until.is_some_and(|t| now < t) {
         return None;
@@ -352,107 +480,149 @@ impl Pool {
     None
   }
 
-  fn find(&self, host: &Arc<Host>, shared: &mut Vec<Arc<Conn>>, h3: Option<H3Target>, blocking: bool) -> Found {
-    shared.retain(|c| {
-      let keep = !c.is_closed();
-      if !keep {
-        host.count.fetch_sub(1, Ordering::AcqRel);
+  /// A lease on the open connection `pick` chooses, dropping the idle ones it chooses that have closed or expired.
+  fn lease_shared(&self, host: &Arc<Host>, st: &mut HostState, fresh: bool, pick: impl Fn(&[Arc<Conn>], &dyn Fn(&Conn) -> bool) -> Option<usize>) -> Option<Lease> {
+    let idle = |c: &Conn| c.leases.load(Ordering::Acquire) == 0;
+    let open = |c: &Conn| c.has_room() && !(fresh && idle(c));
+    loop {
+      let i = pick(&st.shared, &open)?;
+      if !idle(&st.shared[i]) || self.usable(&st.shared[i]) {
+        return Some(Lease::new(st.shared[i].clone(), host.clone(), true));
       }
-      keep
-    });
-    if let Some(conn) = shared.iter().find(|c| c.proto == Proto::H3 && c.has_room()) {
-      return Found::Lease(Lease::new(conn.clone(), host.clone(), true));
+      st.shared.remove(i);
+      st.count -= 1;
     }
-    if let Some(target) = h3 {
-      let first = !shared.iter().any(|c| c.proto == Proto::H3) && !host.h3_dialing.load(Ordering::Acquire);
-      let another = !target.fallback && host.dialing.load(Ordering::Acquire) == 0;
-      if (first || another) && self.reserve(host) {
-        host.h3_dialing.store(true, Ordering::Release);
-        return Found::DialH3(target);
+  }
+
+  /// Takes a place for a dial. A caller that wants a fresh connection closes an idle one when there is no place left.
+  fn reserve(&self, st: &mut HostState, fresh: bool) -> bool {
+    let max = self.inner.config.max_per_host;
+    if fresh && st.count >= max {
+      let idle = st.shared.iter().position(|c| c.leases.load(Ordering::Acquire) == 0);
+      if st.idle.pop().or_else(|| idle.map(|i| st.shared.remove(i))).is_some() {
+        st.count -= 1;
+      }
+    }
+    let taken = st.take_place(max);
+    if taken {
+      st.dialing += 1;
+    }
+    taken
+  }
+
+  fn find(&self, host: &Arc<Host>, wanted: &mut Wanted) -> Found {
+    let mut guard = host.state.lock();
+    let st = &mut *guard;
+    let before = st.shared.len();
+    st.shared.retain(|c| !c.is_closed());
+    st.count -= before - st.shared.len();
+    let joined = wanted.joined.take();
+    if joined.is_some_and(|seen| seen != st.failures) && st.shared.is_empty() && st.idle.is_empty() {
+      return Found::Fail(st.error.clone().unwrap_or(Error::Closed));
+    }
+    let fresh = wanted.fresh;
+    let waits_for_dial = |st: &HostState| (st.dialing > 0 && st.shared.is_empty()).then_some(st.failures);
+    if let Some(lease) = self.lease_shared(host, st, fresh, |all, open| all.iter().position(|c| c.proto == Proto::H3 && open(c))) {
+      return Found::Lease(lease);
+    }
+    if let Some(target) = &wanted.h3 {
+      let first = !st.shared.iter().any(|c| c.proto == Proto::H3) && !st.h3_dialing;
+      let another = !target.fallback && st.dialing == 0;
+      if (first || another) && self.reserve(st, fresh) {
+        st.h3_dialing = true;
+        return Found::DialH3(target.clone());
       }
       if !target.fallback {
+        wanted.joined = waits_for_dial(st);
         return Found::Wait;
       }
     }
-    if blocking {
-      let callers = |c: &Arc<Conn>| c.blocking.load(Ordering::Acquire);
-      if let Some(conn) = shared.iter().filter(|c| c.proto == Proto::H2 && c.has_room()).min_by_key(|c| callers(c)) {
-        let idle = !host.spreading.load(Ordering::Acquire) && host.dialing.load(Ordering::Acquire) == 0;
-        let crowded = callers(conn) >= BLOCKING_PER_CONN && idle && !host.spread_failed.load(Ordering::Acquire);
-        let lease = Lease::new(conn.clone(), host.clone(), true).blocking();
-        if crowded && self.take_place(host) {
+    if wanted.spreads {
+      let callers = |c: &Conn| c.blocking.load(Ordering::Acquire);
+      let least = |all: &[Arc<Conn>], open: &dyn Fn(&Conn) -> bool| (0..all.len()).filter(|&i| all[i].proto == Proto::H2 && open(&all[i])).min_by_key(|&i| callers(&all[i]));
+      if let Some(lease) = self.lease_shared(host, st, fresh, least) {
+        let alone = !host.spreading.load(Ordering::Acquire) && st.dialing == 0;
+        let crowded = callers(&lease.conn) >= BLOCKING_PER_CONN && alone && !st.spread_failed;
+        let lease = lease.blocking();
+        if crowded && st.take_place(self.inner.config.max_per_host) {
           host.spreading.store(true, Ordering::Release);
           return Found::Spread(lease);
         }
         return Found::Lease(lease);
       }
     }
-    if let Some(conn) = shared.iter().find(|c| c.has_room()) {
-      return Found::Lease(Lease::new(conn.clone(), host.clone(), true));
+    if let Some(lease) = self.lease_shared(host, st, fresh, |all, open| all.iter().position(|c| open(c))) {
+      return Found::Lease(lease);
     }
-    while let Ok(conn) = host.idle_rx.try_recv() {
+    while !fresh && let Some(conn) = st.idle.pop() {
       if self.usable(&conn) {
         return Found::Lease(Lease::new(conn, host.clone(), true));
       }
-      host.count.fetch_sub(1, Ordering::AcqRel);
+      st.count -= 1;
     }
-    if host.proto.load(Ordering::Acquire) != 1 && host.dialing.load(Ordering::Acquire) > 0 {
+    st.drop_overdue(Instant::now());
+    if let Some(opening) = st.left.pop() {
+      return Found::Resume { opening: Box::new(opening), joined: joined.is_some() };
+    }
+    if st.proto != Some(Proto::H1) && st.dialing > 0 {
+      wanted.joined = waits_for_dial(st);
       return Found::Wait;
     }
-    if self.reserve(host) {
-      return Found::Dial;
-    }
-    Found::Wait
+    if self.reserve(st, fresh) { Found::Dial } else { Found::Wait }
   }
 
+  /// Ends a dial, whose place the connection keeps.
   fn dialed(&self, host: &Arc<Host>, result: Result<Arc<Conn>, Error>) -> Result<Lease, Error> {
-    let lease = match result {
-      Ok(conn) => {
-        self.inner.opened.fetch_add(1, Ordering::Relaxed);
-        let proto = match conn.proto {
-          Proto::H1 => 1,
-          Proto::H2 => 2,
-          Proto::H3 => 3,
-        };
-        host.proto.store(proto, Ordering::Release);
-        host.spread_failed.store(false, Ordering::Release);
-        if conn.proto != Proto::H1 {
-          host.shared.lock().push(conn.clone());
+    let opened = result.is_ok();
+    let lease = {
+      let mut st = host.state.lock();
+      st.dialing -= 1;
+      match result {
+        Ok(conn) => {
+          self.inner.opened.fetch_add(1, Ordering::Relaxed);
+          st.proto = Some(conn.proto);
+          st.spread_failed = false;
+          if conn.proto != Proto::H1 {
+            st.shared.push(conn.clone());
+          }
+          Ok(Lease::new(conn, host.clone(), false))
         }
-        Ok(Lease::new(conn, host.clone(), false))
-      }
-      Err(e) => {
-        host.count.fetch_sub(1, Ordering::AcqRel);
-        Err(e)
+        Err(e) => {
+          st.count -= 1;
+          st.failures += 1;
+          st.error = Some(e.clone());
+          Err(e)
+        }
       }
     };
-    host.dialing.fetch_sub(1, Ordering::AcqRel);
     host.notify.notify_all();
+    if opened {
+      self.tend();
+    }
     lease
   }
 
   /// Ends a QUIC dial. A failed one learnt from Alt-Svc marks the alternative broken and gives `None`, so the caller looks again and goes over TCP.
   #[cfg(feature = "http3")]
   fn dialed_h3(&self, host: &Arc<Host>, target: &H3Target, result: Result<Arc<Conn>, Error>) -> Option<Result<Lease, Error>> {
-    host.h3_dialing.store(false, Ordering::Release);
-    match result {
-      Ok(conn) => {
-        host.alt.lock().failures = 0;
-        Some(self.dialed(host, Ok(conn)))
-      }
-      Err(e) if !target.fallback => Some(self.dialed(host, Err(e))),
-      Err(_) => {
-        {
-          let mut alt = host.alt.lock();
-          alt.broken_until = Some(Instant::now() + H3_BROKEN * (1u32 << alt.failures.min(6)));
-          alt.failures += 1;
+    {
+      let mut st = host.state.lock();
+      st.h3_dialing = false;
+      match &result {
+        Ok(_) => st.alt.failures = 0,
+        Err(_) if target.fallback => {
+          st.alt.broken_until = Some(Instant::now() + H3_BROKEN * (1u32 << st.alt.failures.min(6)));
+          st.alt.failures += 1;
+          st.count -= 1;
+          st.dialing -= 1;
+          drop(st);
+          host.notify.notify_all();
+          return None;
         }
-        host.count.fetch_sub(1, Ordering::AcqRel);
-        host.dialing.fetch_sub(1, Ordering::AcqRel);
-        host.notify.notify_all();
-        None
+        Err(_) => {}
       }
     }
+    Some(self.dialed(host, result))
   }
 
   /// Records the `Alt-Svc` values of a response from `key`'s origin.
@@ -466,7 +636,8 @@ impl Pool {
       return;
     }
     let host = self.host(key);
-    let mut alt = host.alt.lock();
+    let mut st = host.state.lock();
+    let alt = &mut st.alt;
     for value in values {
       match crate::altsvc::parse(value) {
         crate::altsvc::AltSvc::Clear => alt.h3 = None,
@@ -492,69 +663,136 @@ impl Pool {
     }
   }
 
-  pub(crate) fn checkout_sync(&self, key: &Key, dialer: &Dialer, deadline: Option<Instant>) -> Result<Lease, Error> {
+  /// A connection for `key`. `fresh` leaves out the idle ones, after one of them turned out closed.
+  pub(crate) fn checkout_sync(&self, key: &Key, dialer: &Dialer, deadline: Option<Instant>, fresh: bool) -> Result<Lease, Error> {
     let host = self.host(key);
-    let tunnelled = key.via.as_ref().is_some_and(|via| via.tunnel);
+    let spreads = !key.via.as_ref().is_some_and(|via| via.tunnel);
+    let mut wanted = Wanted { h3: None, spreads, fresh, joined: None };
     loop {
       self.advance(&host);
       let seen = host.notify.epoch();
-      let h3 = self.h3_target(&host, key, dialer);
-      let found = {
-        let mut shared = host.shared.lock();
-        self.find(&host, &mut shared, h3, !tunnelled)
-      };
-      match found {
+      wanted.h3 = self.h3_target(&host, key, dialer);
+      let (opening, retry) = match self.find(&host, &mut wanted) {
         Found::Lease(lease) => return Ok(lease),
-        Found::Dial => return self.dialed(&host, dial::dial_sync(dialer, key, deadline)).map(Lease::blocking),
+        Found::Fail(e) => return Err(e),
         Found::Spread(lease) => {
           self.spread(&host, &lease.conn, key, dialer);
           return Ok(lease);
         }
         #[cfg(feature = "http3")]
         Found::DialH3(target) => {
-          if let Some(r) = self.dialed_h3(&host, &target, dial::dial_h3_sync(dialer, key, &target, deadline)) {
-            return r;
+          let reservation = Reservation { host: &host, h3: true };
+          let dialed = dial::dial_h3_sync(dialer, key, &target, deadline);
+          std::mem::forget(reservation);
+          match self.dialed_h3(&host, &target, dialed) {
+            Some(r) => return r,
+            None => continue,
           }
         }
         #[cfg(not(feature = "http3"))]
         Found::DialH3(_) => unreachable!("no HTTP/3 target without the http3 feature"),
-        Found::Wait => host.notify.wait_sync(seen, Self::limit(deadline)?),
+        Found::Wait => {
+          host.notify.wait_sync(seen, Self::limit(deadline)?);
+          continue;
+        }
+        Found::Resume { opening, joined } => (*opening, !joined),
+        Found::Dial => {
+          let reservation = Reservation { host: &host, h3: false };
+          let since = Instant::now();
+          let addrs = dial::resolve_sync(key);
+          std::mem::forget(reservation);
+          match addrs {
+            Ok(addrs) => (Opening::new(dialer, key, addrs, since), false),
+            Err(e) => return self.dialed(&host, Err(e)),
+          }
+        }
+      };
+      let mut driving = Driving { pool: self, host: &host, opening: Some(opening) };
+      let result = loop {
+        if let Some(result) = driving.advance() {
+          break result;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+          return Err(Error::Timeout);
+        }
+        if let Some(opening) = &driving.opening {
+          opening.wait_sync(deadline)?;
+        }
+      };
+      match self.dialed(&host, result) {
+        Err(_) if retry => {}
+        r => return r.map(|lease| if spreads { lease.blocking() } else { lease }),
       }
     }
   }
 
-  pub(crate) async fn checkout_async(&self, key: &Key, dialer: &Dialer, deadline: Option<Instant>) -> Result<Lease, Error> {
+  /// [`Pool::checkout_sync`] on the tokio runtime.
+  pub(crate) async fn checkout_async(&self, key: &Key, dialer: &Dialer, deadline: Option<Instant>, fresh: bool) -> Result<Lease, Error> {
     let host = self.host(key);
+    let mut wanted = Wanted { h3: None, spreads: false, fresh, joined: None };
     loop {
       self.advance(&host);
       let seen = host.notify.epoch();
-      let h3 = self.h3_target(&host, key, dialer);
-      let found = {
-        let mut shared = host.shared.lock_async().await;
-        self.find(&host, &mut shared, h3, false)
-      };
-      match found {
+      wanted.h3 = self.h3_target(&host, key, dialer);
+      let (opening, retry) = match self.find(&host, &mut wanted) {
         Found::Lease(lease) => return Ok(lease),
+        Found::Fail(e) => return Err(e),
         Found::Spread(_) => unreachable!("only blocking callers spread"),
-        Found::Dial => {
-          let reservation = Reservation { host: &host, h3: false };
-          let dialed = dial::dial_async(dialer, key, deadline).await;
-          std::mem::forget(reservation);
-          return self.dialed(&host, dialed);
-        }
         #[cfg(feature = "http3")]
         Found::DialH3(target) => {
           let reservation = Reservation { host: &host, h3: true };
           let dialed = dial::dial_h3_async(dialer, key, &target, deadline).await;
           std::mem::forget(reservation);
-          if let Some(r) = self.dialed_h3(&host, &target, dialed) {
-            return r;
+          match self.dialed_h3(&host, &target, dialed) {
+            Some(r) => return r,
+            None => continue,
           }
         }
         #[cfg(not(feature = "http3"))]
         Found::DialH3(_) => unreachable!("no HTTP/3 target without the http3 feature"),
-        Found::Wait => host.notify.wait_async(seen, Self::limit(deadline)?).await,
+        Found::Wait => {
+          host.notify.wait_async(seen, Self::limit(deadline)?).await;
+          continue;
+        }
+        Found::Resume { opening, joined } => (*opening, !joined),
+        Found::Dial => {
+          let reservation = Reservation { host: &host, h3: false };
+          let since = Instant::now();
+          let addrs = dial::resolve_async(dialer, key, deadline).await;
+          if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Error::Timeout);
+          }
+          std::mem::forget(reservation);
+          match addrs {
+            Ok(addrs) => (Opening::new(dialer, key, addrs, since), false),
+            Err(e) => return self.dialed(&host, Err(e)),
+          }
+        }
+      };
+      let mut driving = Driving { pool: self, host: &host, opening: Some(opening) };
+      let result = loop {
+        if let Some(result) = driving.advance() {
+          break result;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+          return Err(Error::Timeout);
+        }
+        if let Some(opening) = &driving.opening {
+          opening.wait_async(deadline).await?;
+        }
+      };
+      match self.dialed(&host, result) {
+        Err(_) if retry => {}
+        r => return r,
       }
     }
+  }
+}
+
+/// Closes a pool's idle connections as they expire, until it holds none or is gone.
+fn close_idle(pool: Weak<PoolInner>) {
+  while let Some(inner) = pool.upgrade() {
+    let Some(sleep) = (Pool { inner }).sweep() else { return };
+    thread::park_timeout(sleep);
   }
 }

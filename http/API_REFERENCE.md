@@ -79,7 +79,7 @@ Configuration for both clients. `Default` is the configuration `new()` uses.
 
 * `pub fn pool(self, pool: &Pool) -> Self`: shares `pool`. Default: a pool of the client's own.
 * `pub fn timeout(self, timeout: Duration) -> Self`: one deadline per request, from checkout through the end of the body. Default: none.
-* `pub fn connect_timeout(self, timeout: Duration) -> Self`: the most time opening one connection may take: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it the request fails with `Error::Timeout`. Default: none, which limits only the TCP connect, to 30 s.
+* `pub fn connect_timeout(self, timeout: Duration) -> Self`: the most time opening one connection may take: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it every request waiting for that connection fails with `Error::Timeout`. Default: 30 s.
 * `pub fn redirects(self, n: usize) -> Self`: the most redirects followed. Default: 10. `0` returns every redirect as the response.
 * `pub fn decompress(self, on: bool) -> Self`: decode gzip and zstd bodies and send `Accept-Encoding`. Default: `true`, with effect only under `gzip` or `zstd`.
 * `pub fn default_headers(self, headers: http::HeaderMap) -> Self`: sent on every request. A request header of the same name replaces them.
@@ -188,11 +188,15 @@ Connections by origin, shared by every client built with it, blocking and async 
 ### `PoolBuilder`
 
 * `pub fn max_per_host(self, n: usize) -> Self`: connections per origin for both protocols. Default: 32. At least 1.
-* `pub fn idle_timeout(self, d: Duration) -> Self`: an idle connection older than this is not reused. Default: 90 s.
-* `pub fn peek_after(self, d: Duration) -> Self`: an HTTP/1.1 connection idle at least this long is peeked for a server close before reuse. Default: 1 s.
+* `pub fn idle_timeout(self, d: Duration) -> Self`: a connection idle this long is closed. Default: 90 s.
+* `pub fn peek_after(self, d: Duration) -> Self`: a connection idle at least this long is checked for a server close before reuse. Default: zero, which checks every time.
 * `pub fn build(self) -> Pool`
 
-An HTTP/2 connection takes up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS` exchanges. Another opens when the open ones are full or when each already has 8 blocking callers, up to `max_per_host`. The one opened for blocking callers goes to the same address. No caller waits for it and no thread is started: each request moves it on until it is open. Through a proxy tunnel another opens only when the open ones are full. Async requests open another only when the open ones are full. An HTTP/3 connection takes up to the server's bidirectional stream limit the same way.
+The pool runs one thread, which closes idle connections at `idle_timeout`. It starts with the first connection and ends once the pool holds none.
+
+Requests that wait for the same new connection share its outcome. Over TCP, one that gives up leaves the connection opening for the others. A TCP connection still not open after 250 ms, with any tunnel and TLS handshake counted, gets a second attempt beside it, at the next address if there is one. The first to open is used. The second attempt does not count towards `max_per_host`.
+
+An HTTP/2 connection takes up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS` exchanges. Another opens when the open ones are full or when each already has 8 blocking callers, up to `max_per_host`. The one opened for blocking callers goes to the same address. No caller waits for it: each request moves it on until it is open. Through a proxy tunnel another opens only when the open ones are full. Async requests open another only when the open ones are full. An HTTP/3 connection takes up to the server's bidirectional stream limit the same way.
 
 An `https://` origin whose response carried `Alt-Svc: h3` gets its next connection over HTTP/3 while its TCP connections keep serving, until the advertisement's `ma` passes (24 hours without one). `Alt-Svc: clear` forgets it. A QUIC handshake that fails or takes over 1 s leaves the origin on TCP for 5 minutes, doubling with each failure in a row up to 64 times.
 

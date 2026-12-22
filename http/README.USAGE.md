@@ -362,7 +362,7 @@ The deadline covers waiting for a connection, sending, the response head and the
 let client = fibre_http::SyncClient::builder().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(30)).build_sync()?;
 ```
 
-`connect_timeout` limits opening one connection: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it the call fails with `Error::Timeout` too. Without it only the TCP connect is limited (to 30 s) and a handshake runs until the request's deadline.
+`connect_timeout` limits opening one connection: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it the call fails with `Error::Timeout` too. Without it the limit is 30 s.
 
 ## Going Through a Proxy
 
