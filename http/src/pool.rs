@@ -17,6 +17,8 @@ use crate::notify::Notify;
 
 /// The longest a waiter sleeps before looking again even without a notify.
 const WAIT_LIMIT: Duration = Duration::from_millis(100);
+/// Blocking callers that share an HTTP/2 connection before the pool opens another. They take turns at its lock, which costs more the more of them wait.
+const BLOCKING_PER_CONN: usize = 8;
 /// How long an HTTP/3 alternative stays unused after its first failed dial. Each further failure in a row doubles it, up to 64 times.
 #[cfg(feature = "http3")]
 const H3_BROKEN: Duration = Duration::from_secs(5 * 60);
@@ -75,6 +77,8 @@ struct Host {
   /// What the last dial to this origin agreed: 0 not known yet, 1 HTTP/1.1, 2 HTTP/2, 3 HTTP/3.
   proto: AtomicU8,
   shared: HybridMutex<Vec<Arc<Conn>>>,
+  /// Opening another connection for blocking callers failed. They stay on the open ones until a dial succeeds.
+  spread_failed: AtomicBool,
   /// A QUIC dial is under way, so another caller does not start one.
   h3_dialing: AtomicBool,
   #[cfg_attr(not(feature = "http3"), allow(dead_code))]
@@ -151,11 +155,20 @@ pub(crate) struct Lease {
   host: Arc<Host>,
   pub reused: bool,
   released: bool,
+  /// Counted in `Conn::blocking`.
+  blocking: bool,
 }
 
 impl Lease {
   fn new(conn: Arc<Conn>, host: Arc<Host>, reused: bool) -> Self {
-    Self { conn, host, reused, released: false }
+    Self { conn, host, reused, released: false, blocking: false }
+  }
+
+  /// Counts the caller among the connection's blocking ones until the lease goes.
+  fn blocking(mut self) -> Self {
+    self.conn.blocking.fetch_add(1, Ordering::AcqRel);
+    self.blocking = true;
+    self
   }
 
   /// Returns an HTTP/1 connection to the idle set, or drops a closed one.
@@ -178,6 +191,9 @@ impl Lease {
 /// A lease dropped without `release` was given up mid-request. Its HTTP/1 connection is not reused: it closes when this last handle goes.
 impl Drop for Lease {
   fn drop(&mut self) {
+    if self.blocking {
+      self.conn.blocking.fetch_sub(1, Ordering::AcqRel);
+    }
     if self.released {
       return;
     }
@@ -208,6 +224,8 @@ impl Drop for Reservation<'_> {
 enum Found {
   Lease(Lease),
   Dial,
+  /// Dial another HTTP/2 connection for blocking callers. The open ones still have room.
+  Spread,
   #[cfg_attr(not(feature = "http3"), allow(dead_code))]
   DialH3(H3Target),
   Wait,
@@ -237,6 +255,7 @@ impl Pool {
           dialing: AtomicUsize::new(0),
           proto: AtomicU8::new(0),
           shared: HybridMutex::new(Vec::new()),
+          spread_failed: AtomicBool::new(false),
           h3_dialing: AtomicBool::new(false),
           alt: crate::sync::Mutex::new(Alt::default()),
         })
@@ -284,7 +303,7 @@ impl Pool {
     None
   }
 
-  fn find(&self, host: &Arc<Host>, shared: &mut Vec<Arc<Conn>>, h3: Option<H3Target>) -> Found {
+  fn find(&self, host: &Arc<Host>, shared: &mut Vec<Arc<Conn>>, h3: Option<H3Target>, blocking: bool) -> Found {
     shared.retain(|c| {
       let keep = !c.is_closed();
       if !keep {
@@ -304,6 +323,16 @@ impl Pool {
       }
       if !target.fallback {
         return Found::Wait;
+      }
+    }
+    if blocking {
+      let callers = |c: &Arc<Conn>| c.blocking.load(Ordering::Acquire);
+      if let Some(conn) = shared.iter().filter(|c| c.proto == Proto::H2 && c.has_room()).min_by_key(|c| callers(c)) {
+        let crowded = callers(conn) >= BLOCKING_PER_CONN && !host.spread_failed.load(Ordering::Acquire) && host.dialing.load(Ordering::Acquire) == 0;
+        if crowded && self.reserve(host) {
+          return Found::Spread;
+        }
+        return Found::Lease(Lease::new(conn.clone(), host.clone(), true).blocking());
       }
     }
     if let Some(conn) = shared.iter().find(|c| c.has_room()) {
@@ -334,6 +363,7 @@ impl Pool {
           Proto::H3 => 3,
         };
         host.proto.store(proto, Ordering::Release);
+        host.spread_failed.store(false, Ordering::Release);
         if conn.proto != Proto::H1 {
           host.shared.lock().push(conn.clone());
         }
@@ -417,11 +447,15 @@ impl Pool {
       let h3 = self.h3_target(&host, key, dialer);
       let found = {
         let mut shared = host.shared.lock();
-        self.find(&host, &mut shared, h3)
+        self.find(&host, &mut shared, h3, true)
       };
       match found {
         Found::Lease(lease) => return Ok(lease),
-        Found::Dial => return self.dialed(&host, dial::dial_sync(dialer, key, deadline)),
+        Found::Dial => return self.dialed(&host, dial::dial_sync(dialer, key, deadline)).map(Lease::blocking),
+        Found::Spread => match self.dialed(&host, dial::dial_sync(dialer, key, deadline)) {
+          Ok(lease) => return Ok(lease.blocking()),
+          Err(_) => host.spread_failed.store(true, Ordering::Release),
+        },
         #[cfg(feature = "http3")]
         Found::DialH3(target) => {
           if let Some(r) = self.dialed_h3(&host, &target, dial::dial_h3_sync(dialer, key, &target, deadline)) {
@@ -442,10 +476,11 @@ impl Pool {
       let h3 = self.h3_target(&host, key, dialer);
       let found = {
         let mut shared = host.shared.lock_async().await;
-        self.find(&host, &mut shared, h3)
+        self.find(&host, &mut shared, h3, false)
       };
       match found {
         Found::Lease(lease) => return Ok(lease),
+        Found::Spread => unreachable!("only blocking callers spread"),
         Found::Dial => {
           let reservation = Reservation { host: &host, h3: false };
           let dialed = dial::dial_async(dialer, key, deadline).await;

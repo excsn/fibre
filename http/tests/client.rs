@@ -370,6 +370,67 @@ async fn h2c_concurrent_async_requests_share_one_connection() {
   assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
 }
 
+fn blocking_callers(client: &SyncClient, url: &str, threads: usize, rounds: usize) {
+  let start = Arc::new(std::sync::Barrier::new(threads));
+  let callers: Vec<_> = (0..threads)
+    .map(|_| {
+      let (client, url, start) = (client.clone(), url.to_string(), start.clone());
+      std::thread::spawn(move || {
+        start.wait();
+        for _ in 0..rounds {
+          assert_eq!(client.get(&url).send().unwrap().text().unwrap(), "hello");
+        }
+      })
+    })
+    .collect();
+  for c in callers {
+    c.join().unwrap();
+  }
+}
+
+#[test]
+fn h2c_blocking_callers_past_eight_spread_over_connections() {
+  let s = h2c::server();
+  let client = SyncClient::builder().http2_prior_knowledge().build_sync().unwrap();
+  blocking_callers(&client, &url(s.addr, "/slow"), 32, 3);
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn h2c_eight_blocking_callers_share_one_connection() {
+  let s = h2c::server();
+  let client = SyncClient::builder().http2_prior_knowledge().build_sync().unwrap();
+  blocking_callers(&client, &url(s.addr, "/slow"), 8, 3);
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn h2c_spreading_blocking_callers_keeps_to_max_per_host() {
+  let s = h2c::server();
+  let pool = Pool::builder().max_per_host(2).build();
+  let client = SyncClient::builder().pool(&pool).http2_prior_knowledge().build_sync().unwrap();
+  blocking_callers(&client, &url(s.addr, "/slow"), 32, 3);
+  assert_eq!(s.accepted.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn h2c_blocking_callers_keep_their_connection_when_another_cannot_open() {
+  let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+  let addr = listener.local_addr().unwrap();
+  std::thread::spawn(move || {
+    let (sock, _) = listener.accept().unwrap();
+    drop(listener);
+    sock.set_nonblocking(true).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async move { h2c::serve(tokio::net::TcpStream::from_std(sock).unwrap()).await });
+  });
+  let pool = Pool::default();
+  let client = SyncClient::builder().pool(&pool).http2_prior_knowledge().build_sync().unwrap();
+  assert_eq!(client.get(url(addr, "/")).send().unwrap().text().unwrap(), "hello");
+  blocking_callers(&client, &url(addr, "/slow"), 32, 3);
+  assert_eq!(pool.connections_opened(), 1);
+}
+
 #[test]
 fn h2c_threads_and_tasks_share_one_connection() {
   let s = h2c::server();

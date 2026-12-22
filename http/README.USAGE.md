@@ -263,7 +263,7 @@ let response = h2c.get("http://127.0.0.1:8080/").send().await?;
 assert_eq!(response.version(), http::Version::HTTP_2);
 ```
 
-Over TLS, ALPN picks HTTP/2 when the server offers it. Over plain `http://`, `http2_prior_knowledge` speaks HTTP/2 from the first byte. Concurrent requests to one origin share one HTTP/2 connection until the server's stream limit.
+Over TLS, ALPN picks HTTP/2 when the server offers it. Over plain `http://`, `http2_prior_knowledge` speaks HTTP/2 from the first byte. Concurrent async requests to one origin share one HTTP/2 connection until the server's stream limit. Blocking callers share one between up to 8 threads, then the pool opens another, up to `max_per_host`.
 
 Keepalive pings find a dead connection while a request waits on it:
 

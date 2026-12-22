@@ -192,7 +192,7 @@ Connections by origin, shared by every client built with it, blocking and async 
 * `pub fn peek_after(self, d: Duration) -> Self`: an HTTP/1.1 connection idle at least this long is peeked for a server close before reuse. Default: 1 s.
 * `pub fn build(self) -> Pool`
 
-An HTTP/2 connection takes up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS` exchanges; a second opens only when the first is full. An HTTP/3 connection takes up to the server's bidirectional stream limit the same way.
+An HTTP/2 connection takes up to the server's `SETTINGS_MAX_CONCURRENT_STREAMS` exchanges. Another opens when the open ones are full or when each already has 8 blocking callers, up to `max_per_host`. Async requests open another only when the open ones are full. An HTTP/3 connection takes up to the server's bidirectional stream limit the same way.
 
 An `https://` origin whose response carried `Alt-Svc: h3` gets its next connection over HTTP/3 while its TCP connections keep serving, until the advertisement's `ma` passes (24 hours without one). `Alt-Svc: clear` forgets it. A QUIC handshake that fails or takes over 1 s leaves the origin on TCP for 5 minutes, doubling with each failure in a row up to 64 times.
 

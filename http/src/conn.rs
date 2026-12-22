@@ -369,6 +369,8 @@ pub(crate) struct Conn {
   /// Exchanges open and the most allowed, as of the last operation. `has_room` reads these without the lock.
   open: AtomicUsize,
   max: AtomicUsize,
+  /// Blocking callers with a request on this connection.
+  pub(crate) blocking: AtomicUsize,
   idle_since: crate::sync::Mutex<Instant>,
 }
 
@@ -406,6 +408,7 @@ impl Conn {
       closed: AtomicBool::new(false),
       open: AtomicUsize::new(0),
       max: AtomicUsize::new(1),
+      blocking: AtomicUsize::new(0),
       idle_since: crate::sync::Mutex::new(Instant::now()),
     })
   }

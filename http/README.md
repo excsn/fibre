@@ -13,24 +13,24 @@ Simple High Performance Multi-mode Sync/Async HTTP 1/2/3 client.
 
 ## Performance
 
-Requests a second for 64-byte GETs to a local hyper server with N concurrent callers, on an Apple M4 Pro.
+Requests a second for 64-byte GETs to a local hyper server with N concurrent callers, on an Apple M4 Pro. Each figure is the median of 10-second runs on 2026-12-21.
 
 | | N | Fibre HTTP async | Fibre HTTP blocking | hyper | reqwest async | reqwest blocking |
 |---|---|---|---|---|---|---|
-| HTTP/1.1 | 1 | 42,498 | 43,149 | 42,855 | 35,762 | 26,945 |
-| HTTP/1.1 | 8 | 141,966 | 132,618 | 146,463 | 127,205 | 82,051 |
-| HTTP/1.1 | 32 | 169,772 | 124,303 | 174,848 | 171,444 | 85,636 |
-| h2c | 1 | 36,040 | 39,506 | 40,714 | 31,806 | 23,837 |
-| h2c | 8 | 102,049 | 84,630 | 83,779 | 71,631 | 77,187 |
-| h2c | 32 | 126,029 | 73,086 | 81,692 | 74,301 | 112,085 |
+| HTTP/1.1 | 1 | 44,681 | 46,228 | 45,984 | 39,592 | 29,604 |
+| HTTP/1.1 | 8 | 146,495 | 136,273 | 146,075 | 129,416 | 90,503 |
+| HTTP/1.1 | 32 | 165,482 | 119,155 | 171,769 | 169,674 | 102,624 |
+| h2c | 1 | 39,111 | 42,531 | 42,948 | 34,625 | 26,128 |
+| h2c | 8 | 101,988 | 83,696 | 84,954 | 76,642 | 86,012 |
+| h2c | 32 | 138,286 | 161,854 | 85,710 | 80,866 | 126,062 |
 
-HTTP/3 against a local quinn and h3 server, with the h3 crate on quinn as the other client.
+HTTP/3 against a local quinn and h3 server, with the h3 crate on quinn as the other client. The Fibre HTTP figures are from 2026-12-21 and the h3 on quinn figures from 2026-11-22.
 
 | | N | Fibre HTTP async | Fibre HTTP blocking | h3 on quinn |
 |---|---|---|---|---|
-| HTTP/3 | 1 | 29,767 | 30,293 | 30,039 |
-| HTTP/3 | 4 | 50,297 | 47,917 | 49,539 |
-| HTTP/3 | 8 | 56,720 | 53,646 | 49,175 |
+| HTTP/3 | 1 | 30,850 | 31,525 | 30,039 |
+| HTTP/3 | 4 | 53,740 | 51,475 | 49,539 |
+| HTTP/3 | 8 | 61,441 | 58,576 | 49,175 |
 
 ## Features
 
