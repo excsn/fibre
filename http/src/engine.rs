@@ -74,6 +74,11 @@ pub trait Engine {
   /// The peer closed its side of a stream transport. An HTTP/1.1 body without a length ends here.
   fn on_eof(&mut self, out: &mut Output);
 
+  /// The transport failed or was cut off, so a body that only a close would end is not complete.
+  fn on_broken(&mut self, out: &mut Output) {
+    self.on_eof(out);
+  }
+
   fn on_tick(&mut self, now: Instant, out: &mut Output);
 
   fn next_deadline(&self) -> Option<Instant>;

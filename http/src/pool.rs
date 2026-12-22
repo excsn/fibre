@@ -35,8 +35,48 @@ pub(crate) struct Via {
   pub tunnel: bool,
 }
 
+/// What makes a connection one client's rather than another's. Clients share a pool's connections only when all of it is equal.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Settings {
+  pub roots: Vec<Vec<u8>>,
+  pub bundled_roots: bool,
+  pub identity: Option<(Vec<u8>, Vec<u8>)>,
+  pub post_quantum: bool,
+  pub native_tls: bool,
+  pub h2_prior_knowledge: bool,
+  pub h2_keep_alive: Option<(Duration, Duration)>,
+  pub h3_prior_knowledge: bool,
+  pub h3_alt_svc: bool,
+}
+
+/// The clients of one pool with equal settings. Two are the same when they are the same allocation, which `Pool::group` sees to.
+#[derive(Clone)]
+pub(crate) struct Group(Arc<Settings>);
+
+impl PartialEq for Group {
+  fn eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.0, &other.0)
+  }
+}
+
+impl Eq for Group {}
+
+impl std::hash::Hash for Group {
+  fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    Arc::as_ptr(&self.0).hash(state);
+  }
+}
+
+/// `Settings` holds a private key, so none of it is printed.
+impl std::fmt::Debug for Group {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "Group({:p})", Arc::as_ptr(&self.0))
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
+  pub group: Group,
   pub https: bool,
   pub host: String,
   pub port: u16,
@@ -45,12 +85,12 @@ pub(crate) struct Key {
 
 impl Key {
   /// The pool key for `uri`. A forwarded `http://` request keys on the proxy, so its connections serve every origin.
-  pub(crate) fn for_target(uri: &http::Uri, proxies: &crate::proxy::Proxies) -> Result<Key, Error> {
-    let origin = Key::from_uri(uri)?;
+  pub(crate) fn for_target(uri: &http::Uri, proxies: &crate::proxy::Proxies, group: &Group) -> Result<Key, Error> {
+    let origin = Key::from_uri(uri, group)?;
     Ok(match proxies.for_target(origin.https, &origin.host) {
       None => origin,
       Some(proxy) if origin.https => Key { via: Some(Via { proxy: proxy.clone(), tunnel: true }), ..origin },
-      Some(proxy) => Key { https: false, host: proxy.host.clone(), port: proxy.port, via: Some(Via { proxy: proxy.clone(), tunnel: false }) },
+      Some(proxy) => Key { group: origin.group, https: false, host: proxy.host.clone(), port: proxy.port, via: Some(Via { proxy: proxy.clone(), tunnel: false }) },
     })
   }
 
@@ -59,16 +99,25 @@ impl Key {
     self.via.as_ref().filter(|v| !v.tunnel).map(|v| &v.proxy)
   }
 
-  fn from_uri(uri: &http::Uri) -> Result<Key, Error> {
-    let https = match uri.scheme_str() {
-      Some("https") => true,
-      Some("http") => false,
-      other => return Err(Error::Url(format!("unsupported scheme {other:?}"))),
-    };
-    let host = uri.host().ok_or_else(|| Error::Url("no host".into()))?.trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-    Ok(Key { https, host, port, via: None })
+  fn from_uri(uri: &http::Uri, group: &Group) -> Result<Key, Error> {
+    let (https, host, port) = origin(uri)?;
+    Ok(Key { group: group.clone(), https, host: host.to_string(), port, via: None })
   }
+}
+
+/// Whether two URLs have the same scheme, host and port.
+pub(crate) fn same_origin(a: &http::Uri, b: &http::Uri) -> bool {
+  matches!((origin(a), origin(b)), (Ok((https, host, port)), Ok(b)) if https == b.0 && host.eq_ignore_ascii_case(b.1) && port == b.2)
+}
+
+fn origin(uri: &http::Uri) -> Result<(bool, &str, u16), Error> {
+  let https = match uri.scheme_str() {
+    Some("https") => true,
+    Some("http") => false,
+    other => return Err(Error::Url(format!("unsupported scheme {other:?}"))),
+  };
+  let host = uri.host().ok_or_else(|| Error::Url("no host".into()))?.trim_start_matches('[').trim_end_matches(']');
+  Ok((https, host, uri.port_u16().unwrap_or(if https { 443 } else { 80 })))
 }
 
 struct Host {
@@ -155,7 +204,7 @@ impl Default for PoolBuilder {
 }
 
 impl PoolBuilder {
-  /// Connections per origin, for both protocols.
+  /// Connections per origin, for both protocols. Clients with different connection settings have this many each.
   pub fn max_per_host(mut self, n: usize) -> Self {
     self.max_per_host = n.max(1);
     self
@@ -174,13 +223,15 @@ impl PoolBuilder {
   }
 
   pub fn build(self) -> Pool {
-    Pool { inner: Arc::new(PoolInner { hosts: HybridMutex::new(HashMap::new()), config: self, opened: AtomicUsize::new(0), closer: Mutex::new(None) }) }
+    Pool { inner: Arc::new(PoolInner { hosts: HybridMutex::new(HashMap::new()), config: self, groups: Mutex::new(Vec::new()), opened: AtomicUsize::new(0), closer: Mutex::new(None) }) }
   }
 }
 
 struct PoolInner {
   hosts: HybridMutex<HashMap<Key, Arc<Host>>>,
   config: PoolBuilder,
+  /// The settings of every client the pool has now, each once.
+  groups: Mutex<Vec<Weak<Settings>>>,
   opened: AtomicUsize,
   /// The thread that closes idle connections, while it runs.
   closer: Mutex<Option<Thread>>,
@@ -332,6 +383,18 @@ impl Pool {
   /// Connections this pool has opened since it was built.
   pub fn connections_opened(&self) -> usize {
     self.inner.opened.load(Ordering::Relaxed)
+  }
+
+  /// The group for a client with `settings`, shared with every client that has the same.
+  pub(crate) fn group(&self, settings: Settings) -> Group {
+    let mut groups = self.inner.groups.lock();
+    groups.retain(|g| g.strong_count() > 0);
+    if let Some(same) = groups.iter().filter_map(Weak::upgrade).find(|g| **g == settings) {
+      return Group(same);
+    }
+    let new = Arc::new(settings);
+    groups.push(Arc::downgrade(&new));
+    Group(new)
   }
 
   fn host(&self, key: &Key) -> Arc<Host> {
@@ -643,7 +706,7 @@ impl Pool {
         crate::altsvc::AltSvc::Clear => alt.h3 = None,
         crate::altsvc::AltSvc::H3 { host: h, port, max_age } => {
           let h = if h.is_empty() { key.host.clone() } else { h };
-          alt.h3 = Some((h, port, Instant::now() + max_age));
+          alt.h3 = Some((h, port, crate::after(Instant::now(), max_age)));
         }
         crate::altsvc::AltSvc::Other => {}
       }

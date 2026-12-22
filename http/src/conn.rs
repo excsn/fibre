@@ -156,9 +156,9 @@ impl State {
 
   fn broken(&mut self, e: std::io::Error) {
     if self.error.is_none() {
-      self.error = Some(Error::from(e));
+      self.error = Some(if e.kind() == std::io::ErrorKind::UnexpectedEof { Error::Closed } else { Error::from(e) });
     }
-    self.engine.on_eof(&mut self.out);
+    self.engine.on_broken(&mut self.out);
     self.apply();
     self.closed = true;
     self.pending.clear();
@@ -209,6 +209,10 @@ impl State {
         }
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
         Err(e) => {
+          if got {
+            self.engine.on_input(Input::Stream(&mut self.input), now, &mut self.out);
+            got = false;
+          }
           self.broken(e);
           break;
         }

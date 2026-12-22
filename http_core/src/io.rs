@@ -73,7 +73,7 @@ impl Io {
     matches!(self, Io::Udp(_))
   }
 
-  /// Reads plaintext. `Ok(0)` is the end of the stream, except on a datagram transport, where each read is one datagram.
+  /// Reads plaintext. `Ok(0)` is the end of the stream, except on a datagram transport, where each read is one datagram. A TLS stream that ends without the peer's `close_notify` may have been cut off and fails with `UnexpectedEof`.
   pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
     match self {
       Io::Plain(s) => s.read(buf),
@@ -85,11 +85,9 @@ impl Io {
           match tls.reader().read(buf) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
             Err(e) => return Err(e),
           }
           match tls.read_tls(sock) {
-            Ok(0) => return Ok(0),
             Ok(_) => {
               tls.process_new_packets().map_err(io::Error::other)?;
             }
@@ -250,11 +248,14 @@ pub mod native {
     inbound: VecDeque<u8>,
     outbound: Vec<u8>,
     eof: bool,
+    /// The TLS library asked for more after `eof`, so no `close_notify` had come.
+    cut_off: bool,
   }
 
   impl Read for Mem {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
       if self.inbound.is_empty() {
+        self.cut_off = self.eof;
         return if self.eof { Ok(0) } else { Err(io::ErrorKind::WouldBlock.into()) };
       }
       let n = buf.len().min(self.inbound.len());
@@ -366,17 +367,19 @@ pub mod native {
       let State::Ready(tls) = &mut self.state else { return Err(io::ErrorKind::NotConnected.into()) };
       loop {
         match tls.read(buf) {
+          // Security.framework reports a close without a notify as a clean end.
+          Ok(0) if tls.get_ref().cut_off => return Err(io::ErrorKind::UnexpectedEof.into()),
           Ok(n) => return Ok(n),
           Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
             write_out(&mut self.sock, tls.get_mut())?;
             if tls.get_ref().eof && tls.get_ref().inbound.is_empty() {
-              return Ok(0);
+              return Err(io::ErrorKind::UnexpectedEof.into());
             }
             if !read_in(&mut self.sock, tls.get_mut())? {
               return Err(io::ErrorKind::WouldBlock.into());
             }
           }
-          Err(e) if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted) => return Ok(0),
+          Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(io::ErrorKind::UnexpectedEof.into()),
           Err(e) => return Err(e),
         }
       }

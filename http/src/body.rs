@@ -87,7 +87,7 @@ impl BodyState {
     match event {
       Ok(Event::Data(b)) => match self.decoder.as_mut() {
         None => self.counted(b),
-        Some(d) => match d.push(&b) {
+        Some(d) => match d.push(&b, room(self.limit, self.received)) {
           Ok(out) if out.is_empty() => None,
           Ok(out) => self.counted(out),
           Err(e) => Some(Err(self.fail(e))),
@@ -98,7 +98,8 @@ impl BodyState {
         None
       }
       Ok(Event::End) => {
-        let tail = match self.decoder.as_mut().map(Decoder::finish) {
+        let room = room(self.limit, self.received);
+        let tail = match self.decoder.as_mut().map(|d| d.finish(room)) {
           Some(Err(e)) => return Some(Err(self.fail(e))),
           Some(Ok(tail)) => tail,
           None => Bytes::new(),
@@ -190,6 +191,11 @@ impl BodyState {
       }
     }
   }
+}
+
+/// How much more a body may decode to.
+fn room(limit: Option<usize>, received: usize) -> usize {
+  limit.map_or(usize::MAX, |l| l.saturating_sub(received))
 }
 
 impl Drop for BodyState {

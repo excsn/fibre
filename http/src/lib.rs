@@ -22,6 +22,12 @@ mod response;
 
 use fibre_http_core::{io, notify, sync, wait};
 
+/// `now + d`, or a time that never comes when `d` is too long to add.
+fn after(now: std::time::Instant, d: std::time::Duration) -> std::time::Instant {
+  const NEVER: std::time::Duration = std::time::Duration::from_secs(100 * 365 * 24 * 60 * 60);
+  now + d.min(NEVER)
+}
+
 pub use body::{AsyncBody, SyncBody};
 pub use client::{Async, AsyncClient, Blocking, ClientBuilder, RequestBuilder, SyncClient};
 /// Connection driver counters, for measuring how callers share connections.

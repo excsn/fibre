@@ -104,7 +104,7 @@ Module `io`. Every socket is non-blocking.
 * `pub fn fd(&self) -> RawFd`
 * `pub fn waitable(&self) -> Waitable`
 * `pub fn is_datagram(&self) -> bool`
-* `pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>`: plaintext. `Ok(0)` is the end of the stream, except on `Udp`. `WouldBlock` once the socket and the TLS buffers are both empty.
+* `pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>`: plaintext. `Ok(0)` is the end of the stream, except on `Udp`. `WouldBlock` once the socket and the TLS buffers are both empty. `UnexpectedEof` when a TLS peer closes without `close_notify`.
 * `pub fn seal(&mut self, pending: &mut BytesMut, wire: &mut BytesMut) -> io::Result<()>`: moves `pending` plaintext into `wire` as bytes for the socket.
 * `pub fn writer(&self) -> io::Result<Writer>`: a second handle on the socket.
 * `pub fn handshake(&mut self) -> io::Result<Option<Interest>>`: moves the TLS handshake on. `None` once it is done, otherwise what to wait for.

@@ -444,6 +444,11 @@ pub(crate) async fn run_stream<H: Handler>(
             break;
           }
           Err(e) if e.kind() == ErrorKind::Interrupted => {}
+          // A client that ends TLS without a close_notify still gets its answer.
+          Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            eof = true;
+            break;
+          }
           Err(e) => {
             error = Some(Error::from(e));
             engine.close(&mut out);

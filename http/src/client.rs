@@ -13,7 +13,7 @@ use crate::body::{AsyncBody, BodyState, SyncBody};
 use crate::conn::Proto;
 use crate::dial::Dialer;
 use crate::engine::{Event, OpenError, RequestHead};
-use crate::pool::{Key, Lease, Pool};
+use crate::pool::{Group, Key, Lease, Pool, Settings};
 use crate::response::Response;
 
 const DEFAULT_USER_AGENT: &str = concat!("fibre_http/", env!("CARGO_PKG_VERSION"));
@@ -50,6 +50,7 @@ const REDIRECT_DRAIN: usize = 64 * 1024;
 
 struct Inner {
   pool: Pool,
+  group: Group,
   dialer: Dialer,
   timeout: Option<Duration>,
   user_agent: HeaderValue,
@@ -123,7 +124,7 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
-  /// Shares `pool` with every other client built from it.
+  /// Shares `pool` with every other client built from it. Clients share its connections when their TLS and protocol settings are equal.
   pub fn pool(mut self, pool: &Pool) -> Self {
     self.pool = Some(pool.clone());
     self
@@ -264,7 +265,57 @@ impl ClientBuilder {
     self
   }
 
+  /// The settings an open connection carries. Every field is named, so a new one has to be placed here too.
+  fn settings(&self) -> Settings {
+    let ClientBuilder {
+      pool: _,
+      timeout: _,
+      connect_timeout: _,
+      redirects: _,
+      decompress: _,
+      default_headers: _,
+      max_response_size: _,
+      // Part of the pool's key for each connection.
+      proxies: _,
+      #[cfg(feature = "cookies")]
+      cookie_store: _,
+      user_agent: _,
+      h2_prior_knowledge,
+      h2_keep_alive_interval,
+      h2_keep_alive_timeout,
+      #[cfg(feature = "http3")]
+      h3_prior_knowledge,
+      #[cfg(feature = "http3")]
+      h3_alt_svc,
+      roots,
+      identity,
+      bundled_roots,
+      #[cfg(feature = "rustls")]
+      post_quantum,
+      #[cfg(feature = "native-tls")]
+      native_tls,
+    } = self;
+    #[cfg(not(feature = "http3"))]
+    let (h3_prior_knowledge, h3_alt_svc) = (&false, &false);
+    #[cfg(not(feature = "rustls"))]
+    let post_quantum = &false;
+    #[cfg(not(feature = "native-tls"))]
+    let native_tls = &false;
+    Settings {
+      roots: roots.clone(),
+      bundled_roots: *bundled_roots,
+      identity: identity.clone(),
+      post_quantum: *post_quantum,
+      native_tls: *native_tls,
+      h2_prior_knowledge: *h2_prior_knowledge,
+      h2_keep_alive: h2_keep_alive_interval.map(|interval| (interval, *h2_keep_alive_timeout)),
+      h3_prior_knowledge: *h3_prior_knowledge,
+      h3_alt_svc: *h3_alt_svc,
+    }
+  }
+
   fn inner(self) -> Result<Arc<Inner>, Error> {
+    let settings = self.settings();
     #[cfg(feature = "native-tls")]
     let native = match self.native_tls {
       false => None,
@@ -346,8 +397,10 @@ impl ClientBuilder {
     };
     #[cfg(all(feature = "http3", feature = "native-tls"))]
     let h3 = h3.filter(|_| native.is_none());
+    let pool = self.pool.unwrap_or_default();
     Ok(Arc::new(Inner {
-      pool: self.pool.unwrap_or_default(),
+      group: pool.group(settings),
+      pool,
       dialer: Dialer {
         #[cfg(feature = "rustls")]
         tls,
@@ -590,9 +643,9 @@ impl<M> RequestBuilder<M> {
     if let Some(e) = self.error {
       return Err(e);
     }
-    let uri = self.uri?;
-    let key = Key::for_target(&uri, &self.inner.dialer.proxies)?;
     let mut headers = self.headers;
+    let uri = take_credentials(self.uri?, &mut headers)?;
+    let key = Key::for_target(&uri, &self.inner.dialer.proxies, &self.inner.group)?;
     for name in self.inner.default_headers.keys() {
       if !headers.contains_key(name) {
         for value in self.inner.default_headers.get_all(name) {
@@ -629,6 +682,20 @@ impl<M> RequestBuilder<M> {
     let caller_cookie = headers.contains_key(http::header::COOKIE);
     Ok(Prepared { inner: self.inner, method: self.method, uri, headers, body: self.body, sends_body, key, deadline, decode, caller_cookie, protocol: self.protocol })
   }
+}
+
+/// `uri` without its userinfo, which goes into `Authorization` as Basic credentials unless that is set already.
+fn take_credentials(uri: Uri, headers: &mut HeaderMap) -> Result<Uri, Error> {
+  let Some((userinfo, host)) = uri.authority().and_then(|a| a.as_str().rsplit_once('@')) else { return Ok(uri) };
+  if !headers.contains_key(http::header::AUTHORIZATION) {
+    let mut value = HeaderValue::from_str(&crate::proxy::basic(userinfo)).map_err(|e| Error::Url(e.to_string()))?;
+    value.set_sensitive(true);
+    headers.insert(http::header::AUTHORIZATION, value);
+  }
+  let authority = host.parse().map_err(|e: http::uri::InvalidUri| Error::Url(e.to_string()))?;
+  let mut parts = uri.into_parts();
+  parts.authority = Some(authority);
+  Uri::from_parts(parts).map_err(|e| Error::Url(e.to_string()))
 }
 
 /// `application/x-www-form-urlencoded`: unreserved bytes as they are, space as `+`, the rest as `%XX`.
@@ -720,7 +787,6 @@ impl Prepared {
       return Err(Error::TooManyRedirects);
     }
     let Ok(uri) = resolve(&self.uri, location) else { return Ok(None) };
-    let key = Key::for_target(&uri, &self.inner.dialer.proxies)?;
     let to_get = match status.as_u16() {
       303 => self.method != Method::HEAD,
       301 | 302 => self.method == Method::POST,
@@ -738,14 +804,14 @@ impl Prepared {
         next.headers.remove(name);
       }
     }
-    if key != self.key {
+    if !crate::pool::same_origin(&uri, &self.uri) {
       for name in [http::header::AUTHORIZATION, http::header::COOKIE, http::header::PROXY_AUTHORIZATION] {
         next.headers.remove(name);
       }
       next.caller_cookie = false;
     }
-    next.uri = uri;
-    next.key = key;
+    next.uri = take_credentials(uri, &mut next.headers)?;
+    next.key = Key::for_target(&next.uri, &self.inner.dialer.proxies, &self.inner.group)?;
     Ok(Some(next))
   }
 

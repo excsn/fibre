@@ -77,13 +77,13 @@ An async client on tokio. `Clone` shares the configuration and the pool.
 
 Configuration for both clients. `Default` is the configuration `new()` uses.
 
-* `pub fn pool(self, pool: &Pool) -> Self`: shares `pool`. Default: a pool of the client's own.
+* `pub fn pool(self, pool: &Pool) -> Self`: shares `pool`. Clients share its connections only when their TLS, HTTP/2 and HTTP/3 settings are equal. Default: a pool of the client's own.
 * `pub fn timeout(self, timeout: Duration) -> Self`: one deadline per request, from checkout through the end of the body. Default: none.
 * `pub fn connect_timeout(self, timeout: Duration) -> Self`: the most time opening one connection may take: the TCP connect, a proxy tunnel and the TLS or QUIC handshake, plus the name lookup on the async client. Past it every request waiting for that connection fails with `Error::Timeout`. Default: 30 s.
 * `pub fn redirects(self, n: usize) -> Self`: the most redirects followed. Default: 10. `0` returns every redirect as the response.
 * `pub fn decompress(self, on: bool) -> Self`: decode gzip and zstd bodies and send `Accept-Encoding`. Default: `true`, with effect only under `gzip` or `zstd`.
 * `pub fn default_headers(self, headers: http::HeaderMap) -> Self`: sent on every request. A request header of the same name replaces them.
-* `pub fn max_response_size(self, bytes: usize) -> Self`: the most bytes a body may decode to. Default: no limit.
+* `pub fn max_response_size(self, bytes: usize) -> Self`: the most bytes a body may decode to. Decoding stops there. Default: no limit.
 * `pub fn user_agent(self, value: &str) -> Result<Self, Error>`. Default: `fibre_http/<version>`.
 * `pub fn http2_prior_knowledge(self) -> Self`: HTTP/2 without TLS to `http://` origins.
 * `pub fn http2_keep_alive_interval(self, interval: Duration) -> Self`: send a PING after `interval` with nothing read while a request is in flight. Off by default. Idle pooled connections are not pinged.
@@ -185,9 +185,11 @@ Connections by origin, shared by every client built with it, blocking and async 
 * `pub fn builder() -> PoolBuilder`
 * `pub fn connections_opened(&self) -> usize`: connections dialled since it was built.
 
+A client gets a connection only from clients with the same connection settings: roots, `identity`, `post_quantum`, `use_native_tls`, `http2_prior_knowledge`, the HTTP/2 keep-alive and the HTTP/3 settings. Timeouts, headers and the other request settings may differ.
+
 ### `PoolBuilder`
 
-* `pub fn max_per_host(self, n: usize) -> Self`: connections per origin for both protocols. Default: 32. At least 1.
+* `pub fn max_per_host(self, n: usize) -> Self`: connections per origin for both protocols. Clients with different connection settings have this many each. Default: 32. At least 1.
 * `pub fn idle_timeout(self, d: Duration) -> Self`: a connection idle this long is closed. Default: 90 s.
 * `pub fn peek_after(self, d: Duration) -> Self`: a connection idle at least this long is checked for a server close before reuse. Default: zero, which checks every time.
 * `pub fn build(self) -> Pool`
@@ -278,7 +280,7 @@ Under `http3`. Takes `Input::Datagram` and emits `NetAction::Datagram`. Every ca
 |---|---|
 | `Protocol(String)` | The peer broke the protocol or the request could not be built |
 | `Reset(u32)` | The peer reset the exchange with this HTTP/2 or HTTP/3 error code |
-| `Closed` | The connection ended before the exchange did |
+| `Closed` | The connection ended before the exchange did. A body with no length that ends without a clean close, or over TLS without `close_notify`, fails with this or `Io` |
 | `Refused` | The peer never processed the exchange (GOAWAY, `REFUSED_STREAM` or `H3_REQUEST_REJECTED`); safe to send again |
 | `Timeout` | The request's deadline passed |
 | `Io(String)` | A socket or body reader error |

@@ -113,7 +113,7 @@ let uploads = SyncClient::builder().pool(&pool).build_sync()?;
 println!("{} connections so far", pool.connections_opened());
 ```
 
-Clients built on one pool reuse each other's connections whatever their mode.
+Clients built on one pool reuse each other's connections whatever their mode, as long as their TLS and protocol settings are the same. Clients with different ones, such as another root certificate or `identity`, each get connections of their own, up to `max_per_host` per group of equal settings.
 
 ## Switching Between Blocking and Async
 
@@ -166,7 +166,7 @@ Query pairs are form-encoded and added after any query already in the URL.
 let response = client.get("https://api.example.com/me").basic_auth("alice", Some("s3cret")).send()?;
 ```
 
-`basic_auth` sets `Authorization: Basic ...` and replaces one already set. Pass `None` to send an empty password.
+`basic_auth` sets `Authorization: Basic ...` and replaces one already set. Pass `None` to send an empty password. Credentials in the URL, `https://alice:s3cret@api.example.com/`, are sent the same way unless the request sets `Authorization` itself.
 
 ### Bodies
 

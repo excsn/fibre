@@ -45,12 +45,17 @@ impl Proxy {
       Some(p) => p.parse().map_err(|_| bad("bad port"))?,
       None => 80,
     };
-    let auth = userinfo.map(|u| {
-      let (user, pass) = u.split_once(':').unwrap_or((u, ""));
-      format!("Basic {}", base64(format!("{}:{}", percent_decode(user), percent_decode(pass)).as_bytes()))
-    });
-    Ok(Proxy { host, port, auth })
+    Ok(Proxy { host, port, auth: userinfo.map(basic) })
   }
+}
+
+/// Basic credentials (RFC 7617) from a URL's userinfo.
+pub(crate) fn basic(userinfo: &str) -> String {
+  let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+  let mut credentials = percent_decode(user);
+  credentials.push(b':');
+  credentials.extend_from_slice(&percent_decode(pass));
+  format!("Basic {}", base64(&credentials))
 }
 
 /// Hosts that bypass the proxy, from `NO_PROXY`.
@@ -183,22 +188,21 @@ impl Tunnel {
   }
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Vec<u8> {
   let bytes = s.as_bytes();
   let mut out = Vec::with_capacity(bytes.len());
   let mut i = 0;
   while i < bytes.len() {
-    if bytes[i] == b'%' && i + 2 < bytes.len() {
-      if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-        out.push(b);
-        i += 3;
-        continue;
-      }
+    let digit = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+    if let (b'%', Some(high), Some(low)) = (bytes[i], digit(i + 1), digit(i + 2)) {
+      out.push((high * 16 + low) as u8);
+      i += 3;
+      continue;
     }
     out.push(bytes[i]);
     i += 1;
   }
-  String::from_utf8_lossy(&out).into_owned()
+  out
 }
 
 pub(crate) fn base64(input: &[u8]) -> String {

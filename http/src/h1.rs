@@ -346,6 +346,14 @@ impl engine::Engine for Engine {
     }
   }
 
+  fn on_broken(&mut self, out: &mut Output) {
+    match self.state {
+      State::Idle => self.shut(None, out),
+      State::Closed => {}
+      _ => self.fail(Error::Closed, out),
+    }
+  }
+
   fn on_tick(&mut self, now: Instant, out: &mut Output) {
     if let State::Await100(_, deadline) = &self.state {
       if now >= *deadline {
