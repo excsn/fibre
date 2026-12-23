@@ -1140,30 +1140,73 @@ async fn stream_request_body(conn: Arc<crate::conn::Conn>, id: crate::engine::Ex
   }
 }
 
-async fn send_request_body_async(req: &Prepared, lease: &Lease, id: crate::engine::ExchangeId) -> Result<(), Error> {
+/// What is left of a streamed body whose response began while it had nothing to send.
+struct Rest {
+  stream: BodyStream,
+  left: Left,
+}
+
+/// Sends the request body. Gives back the rest of a streamed one once its response has begun and the stream has nothing ready: the caller reads the response and sends the rest beside it.
+async fn send_request_body_async(req: &Prepared, lease: &Lease, id: crate::engine::ExchangeId) -> Result<Option<Rest>, Error> {
   match &req.body {
-    ReqBody::Full(b) => lease.conn.send_body_async(id, b.clone(), true, req.deadline).await.map(|_| ()),
+    ReqBody::Full(b) => lease.conn.send_body_async(id, b.clone(), true, req.deadline).await.map(|_| None),
     ReqBody::Stream(slot, _) => {
       let mut stream = slot.lock().take().ok_or_else(|| Error::Protocol("the request body was already read".into()))?;
       let mut left = Left::of(req);
       loop {
-        match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-          Some(Ok(chunk)) if chunk.is_empty() => {}
-          Some(Ok(chunk)) => {
+        let next = {
+          let mut begun = std::pin::pin!(lease.conn.answer_begun_async(id, req.deadline));
+          std::future::poll_fn(|cx| match stream.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(item) => std::task::Poll::Ready(Ok(Some(item))),
+            std::task::Poll::Pending => begun.as_mut().poll(cx).map(|begun| begun.map(|()| None)),
+          })
+          .await?
+        };
+        match next {
+          None => return Ok(Some(Rest { stream, left })),
+          Some(Some(Ok(chunk))) if chunk.is_empty() => {}
+          Some(Some(Ok(chunk))) => {
             left.take(chunk.len())?;
             if !lease.conn.send_body_async(id, chunk, false, req.deadline).await? {
-              return Ok(());
+              return Ok(None);
             }
           }
-          Some(Err(e)) => return Err(e.into()),
-          None => {
+          Some(Some(Err(e))) => return Err(e.into()),
+          Some(None) => {
             left.take(0)?;
-            return lease.conn.send_body_async(id, Bytes::new(), true, req.deadline).await.map(|_| ());
+            return lease.conn.send_body_async(id, Bytes::new(), true, req.deadline).await.map(|_| None);
           }
         }
       }
     }
     ReqBody::Reader(..) => Err(Error::Protocol("a reader body needs the blocking client".into())),
+  }
+}
+
+/// The rest of a streamed body, sent while its response is read. A failure resets the exchange, which ends the response too.
+async fn send_rest_of_body(conn: Arc<crate::conn::Conn>, id: crate::engine::ExchangeId, rest: Rest, deadline: Option<Instant>) {
+  let Rest { mut stream, mut left } = rest;
+  let sent: Result<(), Error> = async {
+    loop {
+      match std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        Some(Ok(chunk)) if chunk.is_empty() => {}
+        Some(Ok(chunk)) => {
+          left.take(chunk.len())?;
+          if !conn.send_body_async(id, chunk, false, deadline).await? {
+            return Ok(());
+          }
+        }
+        Some(Err(e)) => return Err(e.into()),
+        None => {
+          left.take(0)?;
+          return conn.send_body_async(id, Bytes::new(), true, deadline).await.map(|_| ());
+        }
+      }
+    }
+  }
+  .await;
+  if sent.is_err() {
+    conn.reset(id);
   }
 }
 
@@ -1230,11 +1273,15 @@ async fn attempt_async(req: &Prepared, lease: Lease) -> Attempt {
   if req.protocol.is_some() {
     upload = Some(Upload(tokio::spawn(stream_request_body(lease.conn.clone(), id, req.body.clone()))));
   } else if req.sends_body {
-    if let Err(e) = send_request_body_async(req, &lease, id).await {
-      let retry = req.retry(&e, &lease, false);
-      lease.conn.reset(id);
-      lease.release();
-      return if retry { Attempt::again(e) } else { Attempt::Fail(e) };
+    match send_request_body_async(req, &lease, id).await {
+      Ok(None) => {}
+      Ok(Some(rest)) => upload = Some(Upload(tokio::spawn(send_rest_of_body(lease.conn.clone(), id, rest, req.deadline)))),
+      Err(e) => {
+        let retry = req.retry(&e, &lease, false);
+        lease.conn.reset(id);
+        lease.release();
+        return if retry { Attempt::again(e) } else { Attempt::Fail(e) };
+      }
     }
   }
   let mut queued = std::collections::VecDeque::new();

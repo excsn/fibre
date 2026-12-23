@@ -193,7 +193,11 @@ let chunks = stream::iter(vec![Ok(bytes::Bytes::from("part one, ")), Ok(bytes::B
 let response = async_client.post(url).body_stream(chunks, None).send().await?;
 ```
 
-With no length the body goes out chunked over HTTP/1.1. With one, a body that turns out shorter or longer fails the request. If the server answers in full before the body is done, the rest is not sent and `send` returns the answer. A streamed body is read once, so its request is never retried and a 307 or 308 comes back as the response.
+With no length the body goes out chunked over HTTP/1.1. With one, a body that turns out shorter or longer fails the request. If the server answers in full before the body is done, the rest is not sent and `send` returns the answer.
+
+On the async client, a stream that has nothing ready does not hold the answer back. `send` returns once the response head arrives and the rest of the stream is sent while you read the response, so a server can answer and read on. Dropping the response stops the stream. A stream that ends short of its stated length after that point fails the response.
+
+A streamed body is read once, so its request is never retried and a 307 or 308 comes back as the response.
 
 ### Expect: 100-continue
 

@@ -24,7 +24,7 @@ pub(crate) struct BodyState {
   received: usize,
   /// Events taken from the connection in one batch and not yet handled.
   queued: std::collections::VecDeque<Event>,
-  /// The request body of an extended CONNECT, which goes on after the response head.
+  /// A request body that goes on after the response head: an extended CONNECT's and the rest of a streamed one.
   upload: Option<Upload>,
 }
 

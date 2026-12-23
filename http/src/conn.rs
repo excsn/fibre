@@ -364,6 +364,12 @@ impl State {
     }
   }
 
+  /// Whether the response to `id` has begun or can no longer come: its head is queued or `answered` holds.
+  fn answer_begun(&mut self, id: ExchangeId) -> Option<()> {
+    let head = self.slots.get(&id).is_some_and(|slot| slot.events.iter().any(|e| matches!(e, Event::Head(_))));
+    (head || self.answered(id)).then_some(())
+  }
+
   fn flushed(&mut self, id: ExchangeId) -> Option<()> {
     self.flush_now();
     (self.wire.is_empty() || self.writing || self.closed || self.answered(id)).then_some(())
@@ -721,6 +727,11 @@ impl Conn {
         self.drive_async(id, deadline, State::flushed).await?;
       }
     }
+  }
+
+  /// Waits until the response to `id` has begun or can no longer come. Takes no event.
+  pub(crate) async fn answer_begun_async(&self, id: ExchangeId, deadline: Option<Instant>) -> Result<(), Error> {
+    self.drive_async(id, deadline, State::answer_begun).await
   }
 
   /// Every event already queued for `id`, waiting for at least one.
