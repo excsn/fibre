@@ -161,3 +161,25 @@ fn sync_topic_clone_receiver_inherits_subscriptions() {
   let expected: HashSet<(&str, i32)> = [("a", 10), ("b", 20)].iter().cloned().collect();
   assert_eq!(results, expected);
 }
+
+#[test]
+fn sync_topic_send_counted_reports_full_mailboxes() {
+  let (tx, rx) = spmc_topic::channel::<&str, u32>(1);
+  rx.subscribe("news");
+
+  assert_eq!(
+    tx.send_counted("news", 1).unwrap(),
+    spmc_topic::Delivery {
+      delivered: 1,
+      dropped: 0
+    }
+  );
+  assert_eq!(
+    tx.send_counted("news", 2).unwrap(),
+    spmc_topic::Delivery {
+      delivered: 0,
+      dropped: 1
+    }
+  );
+  assert_eq!(rx.recv().unwrap(), ("news", 1));
+}

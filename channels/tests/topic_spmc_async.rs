@@ -169,3 +169,57 @@ async fn mixed_async_sender_sync_receiver() {
   assert_eq!(result, ("b", 456));
   send_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn async_topic_send_counted_reports_full_mailboxes() {
+  let (tx, roomy) = spmc_topic::channel_async::<&str, u32>(8);
+  roomy.subscribe("news");
+
+  assert_eq!(
+    tx.send_counted("news", 1).unwrap(),
+    spmc_topic::Delivery {
+      delivered: 1,
+      dropped: 0
+    }
+  );
+  assert_eq!(
+    tx.send_counted("nobody listens", 1).unwrap(),
+    spmc_topic::Delivery {
+      delivered: 0,
+      dropped: 0
+    }
+  );
+  for n in 2..=8 {
+    tx.send("news", n).unwrap();
+  }
+
+  let overflowing = tx.send_counted("news", 9).unwrap();
+
+  assert_eq!(
+    overflowing,
+    spmc_topic::Delivery {
+      delivered: 0,
+      dropped: 1
+    }
+  );
+  assert_eq!(roomy.recv().await.unwrap(), ("news", 1));
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_counts_each_subscriber_on_its_own() {
+  let (tx, slow) = spmc_topic::channel_async::<&str, u32>(1);
+  let quick = slow.clone();
+  slow.subscribe("news");
+  quick.subscribe("news");
+
+  tx.send("news", 1).unwrap();
+  assert_eq!(quick.recv().await.unwrap(), ("news", 1));
+
+  assert_eq!(
+    tx.send_counted("news", 2).unwrap(),
+    spmc_topic::Delivery {
+      delivered: 1,
+      dropped: 1
+    }
+  );
+}

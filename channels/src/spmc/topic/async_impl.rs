@@ -1,5 +1,6 @@
 #![cfg(feature = "topic")]
 
+use super::Delivery;
 use super::core::{SpmcTopicDispatcher, SubscriberList};
 use super::mailbox::{self, RecvFuture};
 use crate::error::SendError;
@@ -46,9 +47,16 @@ where
   /// message is dropped for that subscriber. The returned `Result` indicates
   /// only if the channel is closed (all receivers dropped).
   pub fn send(&self, topic: K, value: T) -> Result<(), SendError> {
+    self.send_counted(topic, value).map(|_| ())
+  }
+
+  /// Sends like [`send`](Self::send) and reports how many subscribers' mailboxes took the message
+  /// and how many were full and dropped it.
+  pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError> {
     if self.closed.load(Ordering::Relaxed) || self.is_closed() {
       return Err(SendError::Closed);
     }
+    let mut delivery = Delivery::default();
 
     let pinned_map = self.dispatcher.subscriptions.pin();
 
@@ -62,12 +70,16 @@ where
 
       for mailbox_weak in subscribers.iter() {
         if let Some(mailbox_strong) = mailbox_weak.upgrade() {
-          mailbox_strong.deliver((topic.clone(), value.clone()));
+          if mailbox_strong.deliver((topic.clone(), value.clone())) {
+            delivery.delivered += 1;
+          } else {
+            delivery.dropped += 1;
+          }
         }
       }
     }
 
-    Ok(())
+    Ok(delivery)
   }
 
   pub fn close(&self) -> Result<(), CloseError> {

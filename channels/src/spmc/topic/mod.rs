@@ -32,6 +32,15 @@ use std::sync::{
 // --- Public Re-exports ---
 
 pub use async_impl::{AsyncTopicReceiver, AsyncTopicSender};
+
+/// What became of one message sent to a topic, as `send_counted` reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+  /// How many subscribers' mailboxes took the message.
+  pub delivered: usize,
+  /// How many subscribers' mailboxes were full, so the message was dropped for them.
+  pub dropped: usize,
+}
 pub use sync_impl::{TopicReceiver, TopicSender};
 
 // --- Channel Constructors ---

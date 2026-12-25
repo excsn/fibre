@@ -718,6 +718,7 @@ A publish-subscribe channel: one producer broadcasts to the consumers subscribed
 The synchronous sending handle. Not `Clone`; `send` takes `&self`, so one handle behind a shared struct serves many publishers.
 
 *   `pub fn send(&self, topic: K, value: T) -> Result<(), SendError>`: Non-blocking. Drops the message for slow consumers.
+*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: `send` that also reports the outcome. `Delivery { delivered, dropped }` counts the subscribers' mailboxes that took the message and the full ones it was dropped for.
 *   `pub fn close(&self) -> Result<(), CloseError>`
 *   `pub fn is_closed(&self) -> bool`: `true` once every receiver has been dropped or closed.
 *   `pub fn to_async(self) -> AsyncTopicSender<K, T>`
@@ -742,6 +743,7 @@ The synchronous receiving handle. `Clone`.
 The asynchronous sending handle. Not `Clone`; `send` takes `&self`, so one handle behind a shared struct serves many publishers.
 
 *   `pub fn send(&self, topic: K, value: T) -> Result<(), SendError>`: Non-blocking; not a future.
+*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: `send` that also reports the outcome, as on `TopicSender`.
 *   `pub fn close(&self) -> Result<(), CloseError>`
 *   `pub fn is_closed(&self) -> bool`: `true` once every receiver has been dropped or closed.
 *   `pub fn to_sync(self) -> TopicSender<K, T>`

@@ -100,18 +100,21 @@ impl<T> MailboxProducer<T> {
   ///
   /// This operation is **non-blocking**. If the mailbox buffer is full,
   /// the message is dropped, and the function returns immediately.
-  pub(crate) fn deliver(&self, value: T) {
+  ///
+  /// Returns whether the mailbox took the message.
+  pub(crate) fn deliver(&self, value: T) -> bool {
     let mut guard = self.shared.internal.lock();
 
     // If the buffer is full, drop the message and increment the counter.
     if guard.buffer.len() >= guard.capacity {
       guard.dropped_count += 1;
-      return; // Message is dropped here.
+      return false; // Message is dropped here.
     }
 
     // Otherwise, push the message and wake the consumer.
     guard.buffer.push_back(value);
     self.shared.wake_consumer(&mut guard);
+    true
   }
 
   /// Signals to the consumer that the channel is disconnected.
