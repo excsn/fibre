@@ -510,7 +510,7 @@ mod tests {
   }
 
   fn config_from_yaml(yaml: &str) -> Result<ConfigInternal> {
-    let raw: crate::config::raw::ConfigRaw = serde_yaml::from_str(yaml).unwrap();
+    let raw: crate::config::raw::ConfigRaw = yaml_serde::from_str(yaml).unwrap();
     process_raw_config(raw)
   }
 

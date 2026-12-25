@@ -144,7 +144,7 @@ fn build_from_file(config_path: &Path, set_global: bool) -> Result<(DispatchLaye
   let file = StdFsFile::open(config_path)?;
   let reader = io::BufReader::new(file);
   let raw_config: ConfigRaw =
-    serde_yaml::from_reader(reader).map_err(|e| Error::ConfigParse(e.to_string()))?;
+    yaml_serde::from_reader(reader).map_err(|e| Error::ConfigParse(e.to_string()))?;
 
   let internal_config: ConfigInternal = process_raw_config(raw_config)?;
   vlog!(

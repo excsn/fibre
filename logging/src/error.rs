@@ -10,7 +10,7 @@ pub enum Error {
   ConfigRead(#[from] std::io::Error), // Allows easy conversion from io::Error
 
   #[error("Failed to parse configuration: {0}")]
-  ConfigParse(String), // Specific parsing errors might come from serde_yaml, etc.
+  ConfigParse(String), // Specific parsing errors might come from yaml_serde, etc.
 
   #[error("Failed to initialize log bridge: {0}")]
   LogBridgeInit(String),
