@@ -28,6 +28,12 @@ fn after(now: std::time::Instant, d: std::time::Duration) -> std::time::Instant 
   now + d.min(NEVER)
 }
 
+/// Whether `method` defines a meaning for a request body, so an empty one is sent with `content-length: 0` (RFC 9110, section 8.6; RFC 10008 for `QUERY`).
+pub(crate) fn carries_body(method: &http::Method) -> bool {
+  use http::Method;
+  matches!(*method, Method::POST | Method::PUT | Method::PATCH | Method::QUERY)
+}
+
 pub use body::{AsyncBody, SyncBody};
 pub use client::{Async, AsyncClient, Blocking, ClientBuilder, RequestBuilder, SyncClient};
 /// Connection driver counters, for measuring how callers share connections.

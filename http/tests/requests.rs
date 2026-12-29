@@ -60,6 +60,18 @@ fn extension_methods_work_over_http1() {
 }
 
 #[test]
+fn a_method_that_carries_a_body_says_its_length_when_the_body_is_empty() {
+  let addr = h1(|head, _| ok(format!("{:?} {:?}", header(head, "content-length"), header(head, "transfer-encoding"))));
+  let c = client().build_sync().unwrap();
+  for mode in MODES {
+    for (method, sent) in [("POST", "Some(\"0\") None"), ("PUT", "Some(\"0\") None"), ("PATCH", "Some(\"0\") None"), ("QUERY", "Some(\"0\") None"), ("PROPFIND", "None None")] {
+      let request = Request { method, ..post(format!("http://{addr}/"), Body::None) };
+      assert_eq!(send(mode, &c, &request).unwrap().text(), sent, "{mode:?} {method}");
+    }
+  }
+}
+
+#[test]
 fn a_redirect_target_may_hold_a_url_or_a_fragment() {
   for (location, reached) in [("/login?next=http://x.test/", "/login?next=http://x.test/"), ("/a#b?c", "/a"), ("next#x", "/next"), ("?q#x", "/start?q")] {
     let addr = h1(move |head, _| match head.split(' ').nth(1).unwrap() {

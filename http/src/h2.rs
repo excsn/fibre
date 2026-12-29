@@ -14,7 +14,7 @@ use ::h2::{Ping, PingPong, Reason, RecvStream, SendStream};
 use bytes::Bytes;
 use fibre_http_core::h2::{Flag, MemIo};
 use http::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
-use http::{Method, Version};
+use http::Version;
 
 use crate::Error;
 use crate::engine::{self, Capacity, ConnEvent, Event, ExchangeId, Input, NetAction, OpenError, Output, RequestHead, ResponseHead};
@@ -277,7 +277,7 @@ fn has_body(head: &RequestHead) -> bool {
   }
   match head.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
     Some(n) => n > 0,
-    None => matches!(head.method, Method::POST | Method::PUT | Method::PATCH),
+    None => crate::carries_body(&head.method),
   }
 }
 

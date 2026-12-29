@@ -677,7 +677,7 @@ impl<M> RequestBuilder<M> {
     }
     let sends_body = match &self.body {
       _ if self.protocol.is_some() => true,
-      ReqBody::Full(b) => !b.is_empty() || matches!(self.method, Method::POST | Method::PUT | Method::PATCH),
+      ReqBody::Full(b) => !b.is_empty() || crate::carries_body(&self.method),
       _ => {
         if matches!(self.method, Method::GET | Method::HEAD | Method::DELETE | Method::OPTIONS) {
           return Err(Error::Protocol(format!("a streamed body needs a method that carries one, not {}", self.method)));
