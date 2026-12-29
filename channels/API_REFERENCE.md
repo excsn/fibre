@@ -55,6 +55,7 @@ High-performance sync/async channels and hybrid locks for concurrent Rust.
     * [spmc futures](#spmc-futures)
 * [5. Module `fibre::spmc::topic`](#5-module-fibrespmctopic)
     * [topic functions](#topic-functions)
+    * [Struct `topic::Delivery`](#struct-topicdelivery)
     * [Struct `topic::TopicSender<K, T>`](#struct-topictopicsenderk-t)
     * [Struct `topic::TopicReceiver<K, T>`](#struct-topictopicreceiverk-t)
     * [Struct `topic::AsyncTopicSender<K, T>`](#struct-topicasynctopicsenderk-t)
@@ -713,12 +714,19 @@ A publish-subscribe channel: one producer broadcasts to the consumers subscribed
 *   `pub fn channel<K, T>(mailbox_capacity: usize) -> (TopicSender<K, T>, TopicReceiver<K, T>) where K: Eq + Hash + Clone + Send + Sync + 'static, T: Send + Clone + 'static`
 *   `pub fn channel_async<K, T>(mailbox_capacity: usize) -> (AsyncTopicSender<K, T>, AsyncTopicReceiver<K, T>) where K: Eq + Hash + Clone + Send + Sync + 'static, T: Send + Clone + 'static`
 
+### Struct `topic::Delivery`
+
+What became of one message, as `send_counted` returns it. `Clone`, `Copy`, `Default`, `PartialEq`, `Eq` and `Debug`.
+
+*   `pub delivered: usize`: How many subscribers' mailboxes took the message.
+*   `pub dropped: usize`: How many subscribers' mailboxes were full, so the message was dropped for them.
+
 ### Struct `topic::TopicSender<K, T>`
 
 The synchronous sending handle. Not `Clone`; `send` takes `&self`, so one handle behind a shared struct serves many publishers.
 
 *   `pub fn send(&self, topic: K, value: T) -> Result<(), SendError>`: Non-blocking. Drops the message for slow consumers.
-*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: `send` that also reports the outcome. `Delivery { delivered, dropped }` counts the subscribers' mailboxes that took the message and the full ones it was dropped for.
+*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: Sends as `send` does and returns the count of mailboxes that took the message and of full ones it was dropped for. Only receivers subscribed to `topic` at that moment are counted, so a topic with no subscribers returns `Delivery { delivered: 0, dropped: 0 }`. A mailbox of capacity 0 counts as dropped. Returns `Err(SendError::Closed)` where `send` does.
 *   `pub fn close(&self) -> Result<(), CloseError>`
 *   `pub fn is_closed(&self) -> bool`: `true` once every receiver has been dropped or closed.
 *   `pub fn to_async(self) -> AsyncTopicSender<K, T>`
@@ -743,7 +751,7 @@ The synchronous receiving handle. `Clone`.
 The asynchronous sending handle. Not `Clone`; `send` takes `&self`, so one handle behind a shared struct serves many publishers.
 
 *   `pub fn send(&self, topic: K, value: T) -> Result<(), SendError>`: Non-blocking; not a future.
-*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: `send` that also reports the outcome, as on `TopicSender`.
+*   `pub fn send_counted(&self, topic: K, value: T) -> Result<Delivery, SendError>`: Non-blocking; not a future. Counts and errors as on `TopicSender`.
 *   `pub fn close(&self) -> Result<(), CloseError>`
 *   `pub fn is_closed(&self) -> bool`: `true` once every receiver has been dropped or closed.
 *   `pub fn to_sync(self) -> TopicSender<K, T>`

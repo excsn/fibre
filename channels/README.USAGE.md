@@ -346,6 +346,7 @@ All channels share a common set of methods with consistent semantics. Unbounded 
 | Method | MPMC Sender | MPSC Sender (B/U) | SPMC Sender | SPMC Topic Sender | SPSC Sender | Oneshot Sender |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `send()`/`send().await` | ✅ | ✅ | ✅ | ✅ (non-blocking) | ✅ | ✅ (Consumes self) |
+| `send_counted()` | ❌ | ❌ | ❌ | ✅ (non-blocking) | ❌ | N/A |
 | `try_send()` | ✅ | ✅ | ✅ | N/A | ✅ | ✅ (send is try) |
 | `close()` | ✅ | ✅ | ✅ (`&mut self`) | ✅ | ✅ | ✅ |
 | `is_closed()` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -543,6 +544,33 @@ fn main() {
 ```
 
 Keep a subscription on any receiver that waits for disconnection. Dropping or closing the sender only disconnects mailboxes subscribed at that moment, so a receiver with no subscriptions blocks forever in `recv`.
+
+`send` answers `Ok(())` whether or not a mailbox was full. Call `send_counted` to learn how many subscribers got the message and how many missed it.
+
+```rust
+use fibre::spmc::topic;
+
+fn main() {
+    let (tx, slow) = topic::channel::<&'static str, u32>(1);
+    let quick = slow.clone();
+    slow.subscribe("prices");
+    quick.subscribe("prices");
+
+    let first = tx.send_counted("prices", 1).unwrap();
+    assert_eq!((first.delivered, first.dropped), (2, 0));
+
+    quick.recv().unwrap(); // `slow` has not read, so its mailbox of 1 is full
+
+    let second = tx.send_counted("prices", 2).unwrap();
+    assert_eq!((second.delivered, second.dropped), (1, 1));
+    if second.dropped > 0 {
+        eprintln!("{} subscribers missed a price", second.dropped);
+    }
+
+    let nobody = tx.send_counted("news", 3).unwrap();
+    assert_eq!((nobody.delivered, nobody.dropped), (0, 0));
+}
+```
 
 ## Handing Off With Rendezvous
 

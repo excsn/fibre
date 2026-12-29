@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 
-use fibre::error::{RecvError, SendError};
+use fibre::error::{RecvError, SendError, TryRecvError};
 use fibre::spmc::topic as spmc_topic;
 use std::sync::Arc;
 use tokio::sync::Barrier;
@@ -222,4 +222,139 @@ async fn async_topic_send_counted_counts_each_subscriber_on_its_own() {
       dropped: 1
     }
   );
+}
+
+fn delivery(delivered: usize, dropped: usize) -> spmc_topic::Delivery {
+  spmc_topic::Delivery { delivered, dropped }
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_counts_only_the_topics_own_subscribers() {
+  let (tx, news) = spmc_topic::channel_async::<&str, u32>(4);
+  let weather = news.clone();
+  let both = news.clone();
+  news.subscribe("news");
+  weather.subscribe("weather");
+  both.subscribe("news");
+  both.subscribe("weather");
+
+  assert_eq!(tx.send_counted("news", 1).unwrap(), delivery(2, 0));
+  assert_eq!(tx.send_counted("weather", 2).unwrap(), delivery(2, 0));
+  assert_eq!(weather.recv().await.unwrap(), ("weather", 2));
+  assert_eq!(weather.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_stops_counting_a_receiver_that_unsubscribed_or_was_dropped() {
+  let (tx, staying) = spmc_topic::channel_async::<&str, u32>(4);
+  let leaving = staying.clone();
+  let dropped = staying.clone();
+  for rx in [&staying, &leaving, &dropped] {
+    rx.subscribe("news");
+  }
+  assert_eq!(tx.send_counted("news", 1).unwrap(), delivery(3, 0));
+
+  leaving.unsubscribe(&"news");
+  assert_eq!(tx.send_counted("news", 2).unwrap(), delivery(2, 0));
+
+  drop(dropped);
+  assert_eq!(tx.send_counted("news", 3).unwrap(), delivery(1, 0));
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_delivers_again_once_a_full_mailbox_is_read() {
+  let (tx, rx) = spmc_topic::channel_async::<&str, u32>(1);
+  rx.subscribe("news");
+
+  assert_eq!(tx.send_counted("news", 1).unwrap(), delivery(1, 0));
+  assert_eq!(tx.send_counted("news", 2).unwrap(), delivery(0, 1));
+  assert_eq!(rx.recv().await.unwrap(), ("news", 1));
+  assert_eq!(tx.send_counted("news", 3).unwrap(), delivery(1, 0));
+  assert_eq!(rx.recv().await.unwrap(), ("news", 3));
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_drops_every_message_for_a_mailbox_of_no_capacity() {
+  let (tx, rx) = spmc_topic::channel_async::<&str, u32>(0);
+  rx.subscribe("news");
+
+  assert_eq!(tx.send_counted("news", 1).unwrap(), delivery(0, 1));
+  assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_on_a_closed_channel_is_an_error() {
+  let (closed_by_hand, rx) = spmc_topic::channel_async::<&str, u32>(4);
+  rx.subscribe("news");
+  closed_by_hand.close().unwrap();
+  assert_eq!(closed_by_hand.send_counted("news", 1), Err(SendError::Closed));
+
+  let (left_alone, last_receiver) = spmc_topic::channel_async::<&str, u32>(4);
+  last_receiver.subscribe("news");
+  drop(last_receiver);
+  assert_eq!(left_alone.send_counted("news", 1), Err(SendError::Closed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_topic_send_counted_adds_up_to_what_the_receiver_holds_under_concurrent_senders() {
+  const SENDERS: usize = 4;
+  const SENT_BY_EACH: usize = 500;
+  const TIGHT: usize = 64;
+
+  let (tx, tight) = spmc_topic::channel_async::<&str, usize>(TIGHT);
+  tight.subscribe("news");
+  let tx = std::sync::Arc::new(tx);
+
+  let senders: Vec<_> = (0..SENDERS)
+    .map(|_| {
+      let tx = tx.clone();
+      tokio::spawn(async move {
+        let mut total = delivery(0, 0);
+        for n in 0..SENT_BY_EACH {
+          let sent = tx.send_counted("news", n).unwrap();
+          total.delivered += sent.delivered;
+          total.dropped += sent.dropped;
+          tokio::task::yield_now().await;
+        }
+        total
+      })
+    })
+    .collect();
+  let mut total = delivery(0, 0);
+  for sender in senders {
+    let sent = sender.await.unwrap();
+    total.delivered += sent.delivered;
+    total.dropped += sent.dropped;
+  }
+
+  assert_eq!(total, delivery(TIGHT, SENDERS * SENT_BY_EACH - TIGHT));
+  let mut held = 0;
+  while tight.try_recv().is_ok() {
+    held += 1;
+  }
+  assert_eq!(held, total.delivered);
+}
+
+#[tokio::test]
+async fn async_topic_send_counted_works_on_a_sender_converted_from_sync() {
+  let (sync_tx, sync_rx) = spmc_topic::channel::<&str, u32>(1);
+  let tx = sync_tx.to_async();
+  let rx = sync_rx.to_async();
+  rx.subscribe("news");
+
+  assert_eq!(tx.send_counted("news", 1).unwrap(), delivery(1, 0));
+  assert_eq!(tx.send_counted("news", 2).unwrap(), delivery(0, 1));
+  assert_eq!(rx.recv().await.unwrap(), ("news", 1));
+}
+
+#[tokio::test]
+async fn async_topic_send_drops_for_a_full_mailbox_and_still_answers_ok() {
+  let (tx, rx) = spmc_topic::channel_async::<&str, u32>(1);
+  rx.subscribe("news");
+
+  assert_eq!(tx.send("news", 1), Ok(()));
+  assert_eq!(tx.send("news", 2), Ok(()));
+  assert_eq!(tx.send("weather", 3), Ok(()));
+  assert_eq!(rx.recv().await.unwrap(), ("news", 1));
+  assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
 }
