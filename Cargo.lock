@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "fibre_http"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "bytes",
  "cookie_store",
